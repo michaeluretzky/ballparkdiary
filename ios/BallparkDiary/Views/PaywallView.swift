@@ -30,7 +30,7 @@ struct PaywallView: View {
         Perk(symbol: "car.fill", title: "Road-trip builder", detail: "Nearby parks with back-to-back home games, chained into a weekend route"),
         Perk(symbol: "calendar.badge.clock", title: "Anniversary throwbacks", detail: "\"One year ago today\" — your old games resurface on their anniversaries"),
         Perk(symbol: "square.and.arrow.up.fill", title: "Shareable game & recap cards", detail: "Turn any game or season recap into a card to post or send"),
-        Perk(symbol: "icloud.fill", title: "Automatic iCloud backup", detail: "Your lifetime diary, protected — plus a home-screen widget"),
+        Perk(symbol: "icloud.fill", title: "Automatic iCloud backup", detail: "A copy of your diary in your iCloud — plus a home-screen widget"),
         Perk(symbol: "map.fill", title: "Quest card & Pro badges", detail: "The 30-ballpark quest plus division, rivalry, and road-warrior badges")
     ]
 
@@ -67,6 +67,7 @@ struct PaywallView: View {
                             .font(.system(size: 14, weight: .bold))
                             .foregroundStyle(Theme.textSecondary)
                     }
+                    .accessibilityLabel("Close")
                 }
             }
             .alert("Something went wrong", isPresented: Binding(
@@ -76,6 +77,14 @@ struct PaywallView: View {
                 Button("OK") { store.error = nil }
             } message: {
                 Text(store.error ?? "")
+            }
+            .alert("No purchases found", isPresented: Binding(
+                get: { store.restoreFoundNothing },
+                set: { if !$0 { store.restoreFoundNothing = false } }
+            )) {
+                Button("OK") { store.restoreFoundNothing = false }
+            } message: {
+                Text("We didn't find a Ballpark Diary Pro subscription on this Apple ID.")
             }
             .onChange(of: store.isPremium) { _, isPremium in
                 if isPremium { dismiss() }
@@ -148,17 +157,35 @@ struct PaywallView: View {
                 .padding(.vertical, 30)
         } else if let pkg = monthlyPackage {
             VStack(spacing: 12) {
+                // The billed amount is the most prominent price on the screen.
+                VStack(spacing: 2) {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text(pkg.storeProduct.localizedPriceString)
+                            .font(.scoreboard(34, weight: .black))
+                            .foregroundStyle(Theme.textPrimary)
+                        Text("/ month")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    if hasFreeTrial(pkg) {
+                        Text("\(trialLabel(pkg)) free, then \(pkg.storeProduct.localizedPriceString) per month. Cancel anytime.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.textSecondary)
+                            .multilineTextAlignment(.center)
+                    } else {
+                        Text("Billed monthly. Cancel anytime.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+
                 Button {
                     Task { await store.purchase(package: pkg) }
                 } label: {
                     VStack(spacing: 4) {
-                        Text(hasFreeTrial(pkg) ? "Try Pro Free" : "Unlock Pro")
+                        Text(hasFreeTrial(pkg) ? "Start Free Trial" : "Subscribe")
                             .font(.system(size: 17, weight: .heavy))
-                        Text(hasFreeTrial(pkg)
-                             ? "\(trialLabel(pkg)) free, then \(pkg.storeProduct.localizedPriceString)/month"
-                             : "\(pkg.storeProduct.localizedPriceString)/month")
-                            .font(.system(size: 12, weight: .medium))
-                            .opacity(0.9)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 16)
@@ -185,12 +212,34 @@ struct PaywallView: View {
                 .disabled(store.isPurchasing)
             }
         } else {
-            ContentUnavailableView {
-                Label("Pricing unavailable", systemImage: "wifi.exclamationmark")
-            } description: {
-                Text("We couldn't reach the store. Give it another try in a moment.")
+            VStack(spacing: 12) {
+                ContentUnavailableView {
+                    Label("Pricing unavailable", systemImage: "wifi.exclamationmark")
+                } description: {
+                    Text("We couldn't reach the App Store to load plans.")
+                } actions: {
+                    Button {
+                        Task { await store.fetchOfferings(force: true) }
+                    } label: {
+                        Text("Retry")
+                            .font(.system(size: 15, weight: .heavy))
+                            .padding(.horizontal, 28)
+                            .padding(.vertical, 10)
+                            .foregroundStyle(.white)
+                            .background(Capsule().fill(Theme.clayGradient))
+                    }
+                }
+                .foregroundStyle(Theme.textSecondary)
+
+                Button {
+                    Task { await store.restore() }
+                } label: {
+                    Text("Restore Purchases")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                .disabled(store.isPurchasing)
             }
-            .foregroundStyle(Theme.textSecondary)
         }
     }
 

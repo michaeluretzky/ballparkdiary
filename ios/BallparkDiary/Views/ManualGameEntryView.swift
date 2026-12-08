@@ -9,7 +9,7 @@ struct ManualGameEntryView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var date: Date = .now
-    @State private var ballparkId: String = Ballpark.all[0].id
+    @State private var ballparkId: String = ""
     @State private var homeTeamId: String = ""
     @State private var awayTeamId: String = Team.redSox.id
     @State private var homeScore: Int = 0
@@ -19,7 +19,6 @@ struct ManualGameEntryView: View {
     @State private var section: String = ""
     @State private var row: String = ""
     @State private var seat: String = ""
-    @State private var weather: AttendedGame.Weather = .clear
     @State private var companions: String = ""
     @State private var memory: String = ""
     @FocusState private var focusedField: Field?
@@ -40,11 +39,17 @@ struct ManualGameEntryView: View {
         case idle
         case verifying
         case verified(game: AttendedGame, notice: String?)
+        /// More than one game matched (a doubleheader) — the user picks.
+        case chooseGame([MLBGameResult])
         case notFound
         case savedUnverified
     }
 
-    private var ballpark: Ballpark { Ballpark.by(id: ballparkId) ?? Ballpark.all[0] }
+    private var ballpark: Ballpark { Ballpark.by(id: ballparkId) ?? .unknown }
+    /// A game on a later calendar day than today is saved as upcoming.
+    private var isFutureDate: Bool {
+        Calendar.current.startOfDay(for: date) > Calendar.current.startOfDay(for: .now)
+    }
     private var resolvedHomeTeamId: String {
         homeTeamId.isEmpty ? ballpark.team.id : homeTeamId
     }
@@ -81,7 +86,6 @@ struct ManualGameEntryView: View {
                             DatePicker(
                                 "Game date",
                                 selection: $date,
-                                in: ...Date.now,
                                 displayedComponents: .date
                             )
                             .datePickerStyle(.compact)
@@ -123,6 +127,13 @@ struct ManualGameEntryView: View {
                         }
 
                         if case .idle = verifyState {
+                            if isFutureDate {
+                                Text("Future date — this will be saved as an upcoming game and scored once it's played.")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 4)
+                            } else {
                             FormCard(title: "Your best guess at the score") {
                                 HStack(spacing: 12) {
                                     ScoreStepper(
@@ -136,6 +147,7 @@ struct ManualGameEntryView: View {
                                         value: $homeScore
                                     )
                                 }
+                            }
                             }
 
                             FormCard(title: "You rooted for") {
@@ -187,6 +199,13 @@ struct ManualGameEntryView: View {
                             switch verifyState {
                             case .verified(_, let notice):
                                 VerifiedNotice(message: notice)
+                            case .chooseGame(let options):
+                                DoubleheaderChooser(options: options) { picked in
+                                    applyUnsureResolution(from: picked)
+                                    Task { @MainActor in await finishVerification(with: picked) }
+                                } cancel: {
+                                    verifyState = .idle
+                                }
                             case .notFound:
                                 NotFoundNotice(date: date, home: resolvedHomeTeamId, away: awayTeamId) {
                                     verifyState = .idle
@@ -207,6 +226,14 @@ struct ManualGameEntryView: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
+                }
+            }
+            .onAppear {
+                // Start on the user's own team's park — never a random first park.
+                if ballparkId.isEmpty {
+                    let park = Ballpark.home(teamId: store.favoriteTeamId, on: .now) ?? Ballpark.all.first
+                    ballparkId = park?.id ?? ""
+                    if let park { homeTeamId = park.team.id }
                 }
             }
             .navigationTitle("Add a Game")
@@ -289,7 +316,7 @@ struct ManualGameEntryView: View {
         resolvingUnsure = isHomeUnsure || isAwayUnsure
 
         // When one team is unknown, scan the schedule using the known team
-        // and fill in the missing opponent from the first matching game.
+        // and fill in the missing opponent from the real matchup.
         if resolvingUnsure {
             let knownTeamId = isHomeUnsure ? awayTeamId : resolvedHomeTeamId
             guard let knownMlbId = Team.by(id: knownTeamId)?.mlbId, knownMlbId > 0 else {
@@ -299,29 +326,14 @@ struct ManualGameEntryView: View {
             }
 
             Task { @MainActor in
-                guard let results = try? await MLBStatsService.shared.games(on: date, teamMlbId: knownMlbId),
-                      let match = results.first
-                else {
-                    withAnimation(Theme.Motion.snappy) {
-                        verifyState = .notFound
-                        verifyMessage = "We couldn't find a game for that team on that date."
-                    }
+                let fetched = try? await MLBStatsService.shared.games(on: date, teamMlbId: knownMlbId)
+                guard let results = fetched else {
+                    // Offline — keep it as an unverified entry; refresh checks it later.
+                    withAnimation(Theme.Motion.snappy) { saveUnverified() }
                     return
                 }
-
-                // Resolve the missing team from the actual matchup
-                let resolvedHomeMlbId = isHomeUnsure ? match.homeMlbId : Team.by(id: resolvedHomeTeamId)?.mlbId ?? 0
-                let resolvedAwayMlbId = isAwayUnsure ? match.awayMlbId : Team.by(id: awayTeamId)?.mlbId ?? 0
-
-                // Update team selections from the real data
-                if isHomeUnsure, let resolvedTeam = Team.by(mlbId: match.homeMlbId) {
-                    homeTeamId = resolvedTeam.id
-                }
-                if isAwayUnsure, let resolvedTeam = Team.by(mlbId: match.awayMlbId) {
-                    awayTeamId = resolvedTeam.id
-                }
-
-                await finishVerification(with: match)
+                let candidates = results.filter { $0.homeMlbId == knownMlbId || $0.awayMlbId == knownMlbId }
+                await resolve(candidates, notFoundMessage: "We couldn't find a game for that team on that date.")
             }
             return
         }
@@ -336,18 +348,11 @@ struct ManualGameEntryView: View {
 
         Task { @MainActor in
             if let results = try? await MLBStatsService.shared.games(on: date, teamMlbId: homeMlbId) {
-                let match = results.first { result in
+                let candidates = results.filter { result in
                     (result.homeMlbId == homeMlbId && result.awayMlbId == awayMlbId) ||
                     (result.awayMlbId == homeMlbId && result.homeMlbId == awayMlbId)
                 }
-                if let match {
-                    await finishVerification(with: match)
-                } else {
-                    withAnimation(Theme.Motion.snappy) {
-                        verifyState = .notFound
-                        verifyMessage = "We couldn't find that matchup on that date."
-                    }
-                }
+                await resolve(candidates, notFoundMessage: "We couldn't find that matchup on that date.")
             } else {
                 // Offline — save unverified, auto re-verify later.
                 withAnimation(Theme.Motion.snappy) {
@@ -357,19 +362,49 @@ struct ManualGameEntryView: View {
         }
     }
 
+    /// One match verifies; two (a doubleheader) asks which game; none is not found.
+    @MainActor
+    private func resolve(_ candidates: [MLBGameResult], notFoundMessage: String) async {
+        let sorted = candidates.sorted { $0.date < $1.date }
+        switch sorted.count {
+        case 0:
+            withAnimation(Theme.Motion.snappy) {
+                verifyState = .notFound
+                verifyMessage = notFoundMessage
+            }
+        case 1:
+            applyUnsureResolution(from: sorted[0])
+            await finishVerification(with: sorted[0])
+        default:
+            withAnimation(Theme.Motion.snappy) { verifyState = .chooseGame(sorted) }
+        }
+    }
+
+    /// Fill in a team the user wasn't sure about from the real matchup.
+    private func applyUnsureResolution(from match: MLBGameResult) {
+        if isHomeUnsure, let team = Team.by(mlbId: match.homeMlbId) { homeTeamId = team.id }
+        if isAwayUnsure, let team = Team.by(mlbId: match.awayMlbId) { awayTeamId = team.id }
+    }
+
     /// Shared verification finalization: enrich with box score details and
     /// surface any score discrepancies.
     @MainActor
     private func finishVerification(with match: MLBGameResult) async {
-        guard let baseGame = AttendedGame.from(
+        // The venue MLB reports wins; if it can't be matched, keep the park the
+        // user picked (neutral sites) instead of swapping in the home team's park.
+        let venue = Ballpark.by(venueName: match.venueName)
+            ?? (ballpark.id == Ballpark.unknown.id ? nil : ballpark)
+            ?? Team.by(mlbId: match.homeMlbId).flatMap { Ballpark.home(teamId: $0.id, on: match.date) }
+        guard let venue, let baseGame = AttendedGame.from(
             result: match,
+            ballpark: venue,
             source: "Manual entry (verified)",
-            emailSubject: "Manual entry · \(ballpark.name)",
-            favoriteTeamId: store.favoriteTeamId,
+            emailSubject: "Manual entry · \(venue.name)",
+            favoriteTeamId: store.favoriteTeamId
+        )?.withSeat(
             section: section.isEmpty ? "—" : section,
             row: row.isEmpty ? "—" : row,
-            seat: seat.isEmpty ? "—" : seat,
-            confirmation: nil
+            seat: seat.isEmpty ? "—" : seat
         ) else {
             verifyState = .notFound
             verifyMessage = "Couldn't resolve the ballpark for this game."
@@ -394,7 +429,7 @@ struct ManualGameEntryView: View {
 
         // Build an appropriate notice
         let notice: String?
-        let userEnteredScore = homeScore > 0 || awayScore > 0
+        let userEnteredScore = !isFutureDate && !enrichedGame.isUpcoming && (homeScore > 0 || awayScore > 0)
         let realScoreDiffers = userEnteredScore && (homeScore != enrichedGame.homeScore || awayScore != enrichedGame.awayScore)
 
         if resolvingUnsure {
@@ -416,7 +451,7 @@ struct ManualGameEntryView: View {
     }
 
     private func saveUnverified() {
-        let game = makeGame(isVerified: false, status: .completed)
+        let game = makeGame(isVerified: false, status: isFutureDate ? .upcoming : .completed)
         handleSaveOutcome(store.addManualGameDetailed(game), pending: game, unverified: true)
     }
 
@@ -475,16 +510,18 @@ struct ManualGameEntryView: View {
             id: UUID(),
             date: date,
             ballparkId: ballparkId,
-            homeTeamId: resolvedHomeTeamId,
-            awayTeamId: awayTeamId,
-            homeScore: homeScore,
-            awayScore: awayScore,
+            homeTeamId: isHomeUnsure && homeTeamId == Self.unsureTeamId ? Team.unknown.id : resolvedHomeTeamId,
+            awayTeamId: isAwayUnsure ? Team.unknown.id : awayTeamId,
+            // Unverified scores never feed stats; upcoming games have none yet.
+            homeScore: status == .upcoming ? 0 : homeScore,
+            awayScore: status == .upcoming ? 0 : awayScore,
             userRootedForHome: userRootedForNeither ? nil : userRootedForHome,
             section: section.isEmpty ? "—" : section,
             row: row.isEmpty ? "—" : row,
             seat: seat.isEmpty ? "—" : seat,
             confirmation: nil,
-            weather: weather,
+            // Real weather is unknown for a hand-entered game; only a roof is certain.
+            weather: ballpark.roof == .dome ? .dome : .cloudy,
             firstPitchTempF: 0,
             attendance: 0,
             durationMinutes: 0,
@@ -597,6 +634,59 @@ private struct NotFoundNotice: View {
     }
 }
 
+/// Two games between the same teams that day — let the user pick theirs.
+private struct DoubleheaderChooser: View {
+    let options: [MLBGameResult]
+    let pick: (MLBGameResult) -> Void
+    let cancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "rectangle.split.2x1.fill")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(Theme.lights)
+                Text("Doubleheader — which game were you at?")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Theme.lights)
+            }
+            ForEach(Array(options.enumerated()), id: \.element.gamePk) { index, game in
+                Button { pick(game) } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("GAME \(index + 1)")
+                                .font(.caps(10, weight: .heavy))
+                                .tracking(2)
+                                .foregroundStyle(Theme.clay)
+                            Text(game.date.formatted(date: .omitted, time: .shortened))
+                                .font(.stat(15, weight: .bold))
+                                .foregroundStyle(Theme.textPrimary)
+                        }
+                        Spacer()
+                        if game.isFinal {
+                            Text("\(game.awayScore)–\(game.homeScore)")
+                                .font(.scoreboard(18, weight: .bold))
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(Theme.textMuted)
+                    }
+                    .padding(12)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.cardElevated))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Game \(index + 1), \(game.date.formatted(date: .omitted, time: .shortened))")
+            }
+            Button("Cancel", action: cancel)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Theme.textMuted)
+        }
+        .padding(14)
+        .nightCard()
+    }
+}
+
 private struct SavedUnverifiedNotice: View {
     var body: some View {
         HStack(spacing: 8) {
@@ -674,14 +764,24 @@ private struct BallparkPicker: View {
                     Label(bp.name, systemImage: bp.id == selection ? "checkmark" : "")
                 }
             }
+            Section("Special & international venues") {
+                ForEach(Ballpark.specialVenues) { bp in
+                    Button {
+                        selection = bp.id
+                        onChange(bp.id)
+                    } label: {
+                        Label(bp.name, systemImage: bp.id == selection ? "checkmark" : "")
+                    }
+                }
+            }
         } label: {
             HStack {
-                let bp = Ballpark.by(id: selection) ?? Ballpark.all[0]
+                let bp = Ballpark.by(id: selection) ?? .unknown
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(bp.name)
+                    Text(bp.id == Ballpark.unknown.id ? "Pick a ballpark" : bp.name)
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(Theme.textPrimary)
-                    Text("\(bp.city), \(bp.state)")
+                    Text([bp.city, bp.state].filter { !$0.isEmpty }.joined(separator: ", "))
                         .font(.system(size: 12))
                         .foregroundStyle(Theme.textSecondary)
                 }
@@ -728,7 +828,7 @@ private struct TeamRow: View {
                 }
             } label: {
                 let isUnsure = selection == ManualGameEntryView.unsureTeamId
-                let team = Team.by(id: selection) ?? .yankees
+                let team = Team.by(id: selection) ?? .unknown
                 HStack(spacing: 10) {
                     if isUnsure {
                         ZStack {

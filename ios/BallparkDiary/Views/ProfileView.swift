@@ -105,9 +105,14 @@ struct ProfileView: View {
             }
             .alert("Reset Diary?", isPresented: $showResetConfirm) {
                 Button("Cancel", role: .cancel) {}
-                Button("Export First", role: .cancel) {
+                Button("Export First") {
                     exportedData = store.exportData()
-                    if exportedData != nil { showExportShare = true }
+                    guard exportedData != nil else { return }
+                    // Presenting a sheet while the alert is dismissing is dropped by
+                    // SwiftUI; wait for the alert to finish going away.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                        showExportShare = true
+                    }
                 }
                 Button("Reset Everything", role: .destructive) {
                     withAnimation { store.resetAll() }
@@ -669,6 +674,7 @@ private struct TeamPickerSheet: View {
                             .font(.system(size: 14, weight: .bold))
                             .foregroundStyle(Theme.textSecondary)
                     }
+                    .accessibilityLabel("Close")
                 }
             }
         }
@@ -942,6 +948,8 @@ private struct CloudBackupCard: View {
     let onUnlock: () -> Void
     @State private var restoreMessage: String? = nil
     @State private var showRestoreResult: Bool = false
+    @State private var existingBackupDate: Date? = nil
+    @State private var showExistingBackupChoice: Bool = false
 
     private var backup: CloudBackupService { CloudBackupService.shared }
 
@@ -980,7 +988,11 @@ private struct CloudBackupCard: View {
                             onUnlock()
                             return
                         }
-                        backup.setEnabled(newValue, currentData: store.exportData())
+                        let outcome = backup.setEnabled(newValue, currentData: store.exportData())
+                        if case .existingBackupFound(let date) = outcome {
+                            existingBackupDate = date
+                            showExistingBackupChoice = true
+                        }
                     }
                 ))
                 .tint(Theme.lights)
@@ -1005,8 +1017,9 @@ private struct CloudBackupCard: View {
                 )
             }
 
-            if storeKit.isPremium, backup.isEnabled {
+            if storeKit.isPremium {
                 HStack(spacing: 12) {
+                    if backup.isEnabled {
                     Button {
                         if let data = store.exportData() {
                             backup.backup(data)
@@ -1023,11 +1036,12 @@ private struct CloudBackupCard: View {
                             )
                     }
                     .buttonStyle(.plain)
+                    }
 
                     Button {
                         restoreFromCloud()
                     } label: {
-                        Text("Restore")
+                        Text("Restore from iCloud")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(Theme.clay)
                             .frame(maxWidth: .infinity)
@@ -1043,6 +1057,26 @@ private struct CloudBackupCard: View {
         }
         .padding(16)
         .nightCard()
+        .confirmationDialog(
+            "An iCloud backup already exists",
+            isPresented: $showExistingBackupChoice,
+            titleVisibility: .visible
+        ) {
+            Button("Restore It") {
+                restoreFromCloud()
+                backup.setEnabled(true, currentData: store.exportData(), replaceExisting: true)
+            }
+            Button("Replace with This Device's Diary", role: .destructive) {
+                backup.setEnabled(true, currentData: store.exportData(), replaceExisting: true)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            if let existingBackupDate {
+                Text("Backed up \(existingBackupDate.formatted(.relative(presentation: .named))). Restoring merges it into this diary without duplicates; replacing overwrites it.")
+            } else {
+                Text("Restoring merges it into this diary without duplicates; replacing overwrites it.")
+            }
+        }
         .alert("iCloud Restore", isPresented: $showRestoreResult) {
             Button("OK") { restoreMessage = nil }
         } message: {
@@ -1052,7 +1086,10 @@ private struct CloudBackupCard: View {
 
     private var statusLine: String {
         if !storeKit.isPremium {
-            return "Your lifetime diary, automatically protected in your iCloud."
+            return "Pro: back up your diary to your own iCloud."
+        }
+        if !backup.isICloudAvailable {
+            return "iCloud isn't available. Sign into iCloud in Settings to use backup."
         }
         if !backup.isEnabled {
             return "Turn on to back up your diary automatically after every change."

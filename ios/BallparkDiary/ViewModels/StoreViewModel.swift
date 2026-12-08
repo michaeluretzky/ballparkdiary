@@ -16,7 +16,13 @@ final class StoreViewModel {
     var offerings: Offerings?
     var isLoading: Bool = false
     var isPurchasing: Bool = false
+    /// Errors from actions the user took (purchase, restore) — shown as alerts.
     var error: String?
+    /// Plans couldn't be loaded; the paywall shows a Retry button. Background
+    /// failures never raise an alert on their own.
+    var offeringsFailed: Bool = false
+    /// Restore finished with no Pro purchase on this Apple ID.
+    var restoreFoundNothing: Bool = false
 
     #if DEBUG
     /// True when the debug pro override has been manually enabled.
@@ -77,12 +83,16 @@ final class StoreViewModel {
         }
     }
 
-    func fetchOfferings() async {
+    /// Loads plans once; later calls reuse them unless `force` (Retry).
+    func fetchOfferings(force: Bool = false) async {
+        if offerings?.current != nil, !force { return }
+        guard !isLoading else { return }
         isLoading = true
         do {
             offerings = try await Purchases.shared.offerings()
+            offeringsFailed = offerings?.current == nil
         } catch {
-            self.error = error.localizedDescription
+            offeringsFailed = true
         }
         isLoading = false
     }
@@ -109,9 +119,7 @@ final class StoreViewModel {
         do {
             let info = try await Purchases.shared.restorePurchases()
             revenueCatPremium = info.entitlements[entitlementID]?.isActive == true
-            if !isPremium {
-                self.error = "No previous Ballpark Diary Pro purchase was found on this Apple ID."
-            }
+            restoreFoundNothing = !isPremium
         } catch {
             self.error = error.localizedDescription
         }
@@ -123,7 +131,7 @@ final class StoreViewModel {
             let info = try await Purchases.shared.customerInfo()
             revenueCatPremium = info.entitlements[entitlementID]?.isActive == true
         } catch {
-            self.error = error.localizedDescription
+            // Background check — stay quiet; the customer-info stream retries.
         }
     }
 }

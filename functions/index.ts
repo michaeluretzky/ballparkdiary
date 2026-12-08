@@ -14,7 +14,29 @@ export { ForwardInbox } from "./forward-inbox";
 type Env = {
   DO: Fetcher;
   INBOUND_EMAIL_DOMAIN?: string;
+  /** Shared secret the mail provider must send with every /inbound POST. */
+  INBOUND_SECRET?: string;
 };
+
+/** Constant-time string compare (avoids leaking the secret through timing). */
+function safeEqual(a: string, b: string): boolean {
+  const enc = new TextEncoder();
+  const x = enc.encode(a);
+  const y = enc.encode(b);
+  let diff = x.length ^ y.length;
+  const len = Math.max(x.length, y.length);
+  for (let i = 0; i < len; i++) diff |= (x[i % (x.length || 1)] ?? 0) ^ (y[i % (y.length || 1)] ?? 0);
+  return diff === 0 && x.length > 0;
+}
+
+function inboundAuthorized(request: Request, url: URL, env: Env): boolean {
+  const secret = env.INBOUND_SECRET ?? "";
+  if (secret.length === 0) return false; // fail closed until configured
+  const auth = request.headers.get("authorization") ?? "";
+  const bearer = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
+  const provided = request.headers.get("x-inbound-secret") ?? (bearer || url.searchParams.get("secret") || "");
+  return safeEqual(provided, secret);
+}
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -91,6 +113,10 @@ export default {
 
     // Inbound email webhook from the mail provider.
     if (path === "/inbound" && request.method === "POST") {
+      if (!inboundAuthorized(request, url, env)) {
+        console.warn("inbound: rejected request without a valid secret");
+        return json({ error: "unauthorized" }, 401);
+      }
       return handleInbound(request, env);
     }
 
@@ -104,6 +130,7 @@ async function parseInbound(request: Request): Promise<{
   from: string;
   subject: string;
   text: string;
+  date: string;
 } | null> {
   const contentType = request.headers.get("content-type") ?? "";
   const pick = (obj: Record<string, unknown>, keys: string[]): string => {
@@ -121,6 +148,7 @@ async function parseInbound(request: Request): Promise<{
       from: pick(body, ["from", "From", "sender"]),
       subject: pick(body, ["subject", "Subject"]),
       text: pick(body, ["text", "TextBody", "body-plain", "plain", "html", "HtmlBody"]),
+      date: pick(body, ["date", "Date", "sent_at", "timestamp"]),
     };
   }
 
@@ -134,10 +162,24 @@ async function parseInbound(request: Request): Promise<{
       from: pick(obj, ["from", "sender"]),
       subject: pick(obj, ["subject"]),
       text: pick(obj, ["text", "body-plain", "stripped-text", "html", "body-html"]),
+      date: pick(obj, ["Date", "date", "timestamp"]) || headerDate(pick(obj, ["headers", "message-headers"])),
     };
   }
 
   return null;
+}
+
+/** Pull a Date header out of a raw header block (SendGrid `headers`). */
+function headerDate(headers: string): string {
+  const m = headers.match(/^Date:\s*(.+)$/im);
+  return m ? m[1].trim() : "";
+}
+
+function parseSentAt(raw: string): Date | null {
+  if (!raw) return null;
+  // Mailgun sends a unix timestamp in seconds.
+  const asNumber = /^\d{9,11}$/.test(raw) ? new Date(Number(raw) * 1000) : new Date(raw);
+  return Number.isNaN(asNumber.getTime()) ? null : asNumber;
 }
 
 /** Extract the forwarding token from an address string. */
@@ -165,6 +207,7 @@ async function handleInbound(request: Request, env: Env): Promise<Response> {
     from: envelope.from,
     text: envelope.text,
     receivedAt: new Date(),
+    sentAt: parseSentAt(envelope.date),
   });
 
   if (!candidate) {

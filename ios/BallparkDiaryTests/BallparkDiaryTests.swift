@@ -190,13 +190,23 @@ struct TicketDetectionTests {
 
 struct MilestoneTests {
 
-    private func details(homeRuns: [HomeRunPlay] = [], pitching: [PitchingLine] = []) -> GameDetails {
-        GameDetails(
+    private func details(
+        homeRuns: [HomeRunPlay] = [], pitching: [PitchingLine] = [], batting: [BattingLine] = [],
+        gameType: String = "R", homeErrors: Int = 0, awayErrors: Int = 0,
+        walkOff: WalkOffPlay? = nil, careerHits: [Int: Int] = [:]
+    ) -> GameDetails {
+        var d = GameDetails(
             attendance: 40000, durationMinutes: 180, tempF: 72,
             weatherCondition: "Clear", dayNight: "day",
             homeMlbId: 147, awayMlbId: 111,
-            scoringPlays: [], homeRuns: homeRuns, pitching: pitching
+            scoringPlays: [], homeRuns: homeRuns, pitching: pitching, batting: batting
         )
+        d.gameType = gameType
+        d.homeErrors = homeErrors
+        d.awayErrors = awayErrors
+        d.walkOff = walkOff
+        d.careerHits = careerHits
+        return d
     }
 
     private func homeRun(careerTotal: Int?) -> HomeRunPlay {
@@ -208,13 +218,27 @@ struct MilestoneTests {
     }
 
     private func pitchingLine(
+        id: Int = 543037, name: String = "Gerrit Cole",
         ip: String = "9.0", hits: Int = 4, runs: Int = 1, walks: Int = 1,
-        k: Int = 8, hbp: Int = 0, pitches: Int = 105, cg: Int = 0, sho: Int = 0
+        k: Int = 8, hbp: Int = 0, pitches: Int = 105, faced: Int = 30, cg: Int = 0, sho: Int = 0,
+        saves: Int = 0, isWinner: Bool = true,
+        careerWins: Int? = nil, careerSaves: Int? = nil, careerK: Int? = nil
     ) -> PitchingLine {
         PitchingLine(
-            name: "Gerrit Cole", teamMlbId: 147, inningsPitched: ip,
-            hits: hits, runs: runs, walks: walks, strikeOuts: k, hitBatsmen: hbp,
-            pitches: pitches, battersFaced: 30, completeGames: cg, shutouts: sho, isWinner: true
+            name: name, playerMlbId: id, teamMlbId: 147, inningsPitched: ip,
+            hits: hits, runs: runs, earnedRuns: runs, walks: walks, strikeOuts: k, hitBatsmen: hbp,
+            homeRunsAllowed: 0, pitches: pitches, battersFaced: faced,
+            completeGames: cg, shutouts: sho, saves: saves, losses: 0, holds: 0, blownSaves: 0,
+            isWinner: isWinner, careerWins: careerWins, careerSaves: careerSaves, careerStrikeouts: careerK
+        )
+    }
+
+    private func battingLine(hits: Int, doubles: Int, triples: Int, homeRuns: Int, id: Int = 592450) -> BattingLine {
+        BattingLine(
+            name: "Aaron Judge", playerMlbId: id, teamMlbId: 147,
+            battingOrder: 200, position: "RF",
+            atBats: 5, runs: 3, hits: hits, doubles: doubles, triples: triples, homeRuns: homeRuns,
+            rbi: 4, walks: 0, strikeOuts: 1, stolenBases: 0
         )
     }
 
@@ -229,9 +253,74 @@ struct MilestoneTests {
     }
 
     @Test func perfectGameIsDetected() {
-        let line = pitchingLine(hits: 0, runs: 0, walks: 0, hbp: 0, cg: 1, sho: 1)
+        let line = pitchingLine(hits: 0, runs: 0, walks: 0, hbp: 0, faced: 27, cg: 1, sho: 1)
         let milestones = AttendedGame.milestones(from: details(pitching: [line]))
         #expect(milestones.contains { $0.title == "Perfect Game" && $0.category == .noHitter })
+    }
+
+    @Test func errorBreaksPerfectGameButNotNoHitter() {
+        let line = pitchingLine(hits: 0, runs: 0, walks: 0, hbp: 0, faced: 28, cg: 1, sho: 1)
+        let milestones = AttendedGame.milestones(from: details(pitching: [line], homeErrors: 1))
+        #expect(milestones.contains { $0.title == "No-Hitter" })
+        #expect(!milestones.contains { $0.title == "Perfect Game" })
+    }
+
+    @Test func walkedBatterMakesItANoHitterNotPerfect() {
+        let line = pitchingLine(hits: 0, runs: 0, walks: 2, faced: 29, cg: 1, sho: 1)
+        let milestones = AttendedGame.milestones(from: details(pitching: [line]))
+        #expect(milestones.contains { $0.title == "No-Hitter" })
+    }
+
+    /// A rain-shortened or 8-inning complete game is not a no-hitter.
+    @Test func shortHitlessGameIsNotANoHitter() {
+        let line = pitchingLine(ip: "8.0", hits: 0, runs: 0, walks: 0, faced: 24, cg: 1, sho: 1)
+        let milestones = AttendedGame.milestones(from: details(pitching: [line]))
+        #expect(!milestones.contains { $0.category == .noHitter })
+        #expect(!milestones.contains { $0.title.contains("Maddux") }, "Maddux needs nine innings")
+    }
+
+    @Test func combinedNoHitterIsDetected() {
+        let starter = pitchingLine(id: 1, name: "Starter", ip: "6.0", hits: 0, runs: 0, walks: 1, faced: 19)
+        let reliever = pitchingLine(id: 2, name: "Closer", ip: "3.0", hits: 0, runs: 0, walks: 0, faced: 9, isWinner: false)
+        let milestones = AttendedGame.milestones(from: details(pitching: [starter, reliever]))
+        #expect(milestones.contains { $0.title == "Combined No-Hitter" })
+        #expect(!milestones.contains { $0.title == "No-Hitter" })
+    }
+
+    @Test func cycleIsDetected() {
+        let cycle = battingLine(hits: 4, doubles: 1, triples: 1, homeRuns: 1)
+        #expect(AttendedGame.milestones(from: details(batting: [cycle])).contains { $0.category == .cycle })
+        let noSingle = battingLine(hits: 3, doubles: 1, triples: 1, homeRuns: 1)
+        #expect(!AttendedGame.milestones(from: details(batting: [noSingle])).contains { $0.category == .cycle })
+    }
+
+    @Test func walkOffBecomesHighlight() {
+        let walk = WalkOffPlay(inning: 10, description: "Judge singles home the winning run.", teamMlbId: 147)
+        let highlights = AttendedGame.highlights(from: details(walkOff: walk))
+        #expect(highlights.contains { $0.kind == .walkoff && $0.inning == "B10" })
+    }
+
+    @Test func threeThousandthHitIsDetectedOnlyWhenCrossed() {
+        let line = battingLine(hits: 2, doubles: 0, triples: 0, homeRuns: 0)
+        let crossed = AttendedGame.milestones(from: details(batting: [line], careerHits: [592450: 3001]))
+        #expect(crossed.contains { $0.title == "3000th Career Hit" || $0.stat == "Hit #3000" })
+        let already = AttendedGame.milestones(from: details(batting: [line], careerHits: [592450: 3010]))
+        #expect(!already.contains { $0.category == .hits })
+    }
+
+    /// Career marks count through the game itself; a pitcher already past the
+    /// mark before this game doesn't get it again.
+    @Test func careerWinMilestoneOnlyWhenThisGameCrossesIt() {
+        let crossing = pitchingLine(isWinner: true, careerWins: 200)
+        #expect(AttendedGame.milestones(from: details(pitching: [crossing])).contains { $0.category == .wins && $0.stat == "Win #200" })
+        let past = pitchingLine(isWinner: true, careerWins: 203)
+        #expect(!AttendedGame.milestones(from: details(pitching: [past])).contains { $0.stat == "Win #200" })
+    }
+
+    @Test func postseasonGamesSkipCareerMilestones() {
+        let crossing = pitchingLine(isWinner: true, careerWins: 200)
+        let milestones = AttendedGame.milestones(from: details(pitching: [crossing], gameType: "W"))
+        #expect(!milestones.contains { $0.category == .wins })
     }
 
     @Test func highStrikeoutGameIsDetected() {
@@ -276,7 +365,7 @@ struct AttendedGameBuildTests {
         ))
         #expect(!game.isUpcoming)
         #expect(game.homeTeamId == "nyy" && game.awayTeamId == "bos")
-        #expect(game.userRootedForHome)        // favorite is the home team
+        #expect(game.userRootedForHome == true)        // favorite is the home team
         #expect(game.userWon)                   // home rooted for, 5 > 3
     }
 }
@@ -293,7 +382,8 @@ struct DiaryDedupTests {
             homeScore: 4, awayScore: 2, userRootedForHome: true,
             section: "1", row: "1", seat: "1", confirmation: nil,
             weather: .clear, firstPitchTempF: 70, attendance: 40000, durationMinutes: 180,
-            highlights: [], milestones: [], emailSubject: "test", source: "Test",
+            highlights: [], milestones: [], pitching: [],
+            companions: "", memory: "", emailSubject: "test", source: "Test",
             status: .completed, isVerified: true
         )
     }
@@ -348,7 +438,7 @@ struct DiaryDedupTests {
         let cal = Calendar(identifier: .gregorian)
         let baseComps = DateComponents(calendar: cal, year: 2023, month: 6, day: 15)
         let game1Date = cal.date(bySettingHour: 13, minute: 0, second: 0, of: baseComps.date!)!
-        let game2Date = cal.date(bySettingHour: 19, minute: 0, second: 0, of: baseComps.date!)
+        let game2Date = cal.date(bySettingHour: 19, minute: 0, second: 0, of: baseComps.date!)!
         purge(store, home: "nyy", away: "bos", on: game1Date)
         purge(store, home: "nyy", away: "bos", on: game2Date)
 
@@ -442,9 +532,9 @@ struct DiaryDedupTests {
 @MainActor
 struct NeutralGameStatsTests {
 
-    private func game(rootedForHome: Bool?, homeScore: Int = 5, awayScore: Int = 3) -> AttendedGame {
+    private func game(rootedForHome: Bool?, homeScore: Int = 5, awayScore: Int = 3, dayOffset: Int = 0) -> AttendedGame {
         AttendedGame(
-            id: UUID(), date: Date(timeIntervalSince1970: 1_660_000_000),
+            id: UUID(), date: Date(timeIntervalSince1970: 600_000_000 + Double(dayOffset) * 86_400 * 10),
             ballparkId: "yankee-stadium", homeTeamId: "nyy", awayTeamId: "bos",
             homeScore: homeScore, awayScore: awayScore,
             userRootedForHome: rootedForHome,
@@ -459,13 +549,15 @@ struct NeutralGameStatsTests {
     /// Neutral games (userRootedForHome == nil) must not count as wins or losses.
     @Test func neutralGamesDoNotCountAsLosses() {
         let store = DiaryStore()
+        // The test store loads the persisted diary, so compare against a baseline.
+        let wins = store.winCount, losses = store.lossCount, rooted = store.rootedGames.count
         // Add a neutral game — home won 5-3 but user didn't root for anyone
-        let neutral = store.addManualGame(game(rootedForHome: nil, homeScore: 5, awayScore: 3))
+        let neutral = store.addManualGameDetailed(game(rootedForHome: nil, homeScore: 5, awayScore: 3), bypassNearDuplicateCheck: true).savedGame
         #expect(neutral != nil)
 
-        #expect(store.winCount == 0, "Neutral game should not count as a win")
-        #expect(store.lossCount == 0, "Neutral game should not count as a loss")
-        #expect(store.rootedGames.count == 0, "Neutral game should not be in rootedGames")
+        #expect(store.winCount == wins, "Neutral game should not count as a win")
+        #expect(store.lossCount == losses, "Neutral game should not count as a loss")
+        #expect(store.rootedGames.count == rooted, "Neutral game should not be in rootedGames")
 
         if let neutral { store.deleteGame(neutral.id) }
     }
@@ -473,12 +565,14 @@ struct NeutralGameStatsTests {
     /// A rooted win counts as a win, a rooted loss counts as a loss.
     @Test func rootedGamesCountCorrectly() {
         let store = DiaryStore()
-        let win = store.addManualGame(game(rootedForHome: true, homeScore: 5, awayScore: 3))
-        let loss = store.addManualGame(game(rootedForHome: true, homeScore: 2, awayScore: 4))
+        let wins = store.winCount, losses = store.lossCount, rooted = store.rootedGames.count
+        let win = store.addManualGameDetailed(game(rootedForHome: true, homeScore: 5, awayScore: 3, dayOffset: 1), bypassNearDuplicateCheck: true).savedGame
+        let loss = store.addManualGameDetailed(game(rootedForHome: true, homeScore: 2, awayScore: 4, dayOffset: 2), bypassNearDuplicateCheck: true).savedGame
+        #expect(win != nil && loss != nil)
 
-        #expect(store.winCount == 1)
-        #expect(store.lossCount == 1)
-        #expect(store.rootedGames.count == 2)
+        #expect(store.winCount == wins + 1)
+        #expect(store.lossCount == losses + 1)
+        #expect(store.rootedGames.count == rooted + 2)
 
         if let win { store.deleteGame(win.id) }
         if let loss { store.deleteGame(loss.id) }
@@ -586,14 +680,18 @@ struct FanRecordInsightTests {
         let store = DiaryStore()
         var added: [AttendedGame] = []
 
+        // Consecutive days of one series: skip the near-duplicate review prompt.
+        func add(_ g: AttendedGame) -> AttendedGame? {
+            store.addManualGameDetailed(g, bypassNearDuplicateCheck: true).savedGame
+        }
         // Rooted home (nyy), day, WIN
-        if let g = store.addManualGame(game(on: date(1991, 5, 1), rootedForHome: true, homeScore: 5, awayScore: 2, weather: .clear)) { added.append(g) }
+        if let g = add(game(on: date(1991, 5, 1), rootedForHome: true, homeScore: 5, awayScore: 2, weather: .clear)) { added.append(g) }
         // Rooted home (nyy), night, LOSS
-        if let g = store.addManualGame(game(on: date(1991, 5, 2), rootedForHome: true, homeScore: 1, awayScore: 4, weather: .night)) { added.append(g) }
+        if let g = add(game(on: date(1991, 5, 2), rootedForHome: true, homeScore: 1, awayScore: 4, weather: .night)) { added.append(g) }
         // Rooted away (bos), day, WIN (away won)
-        if let g = store.addManualGame(game(on: date(1991, 5, 3), rootedForHome: false, homeScore: 2, awayScore: 6, weather: .clear)) { added.append(g) }
+        if let g = add(game(on: date(1991, 5, 3), rootedForHome: false, homeScore: 2, awayScore: 6, weather: .clear)) { added.append(g) }
         // Neutral — must not appear in any split
-        if let g = store.addManualGame(game(on: date(1991, 5, 4), rootedForHome: nil, homeScore: 3, awayScore: 1)) { added.append(g) }
+        if let g = add(game(on: date(1991, 5, 4), rootedForHome: nil, homeScore: 3, awayScore: 1)) { added.append(g) }
 
         defer { for g in added { store.deleteGame(g.id) } }
 
@@ -661,6 +759,7 @@ struct FanRecordInsightTests {
 
 // MARK: - Widget snapshot encoding
 
+@MainActor
 struct WidgetSnapshotTests {
 
     /// The snapshot the app writes must decode with the exact shape the
@@ -846,5 +945,130 @@ struct FamousGameDetectionTests {
         #expect(decoded.battingLines.first?.name == "Paul Goldschmidt")
         #expect(decoded.battingLines.first?.lineupSlot == 3)
         #expect(decoded.battingLines.first?.isSubstitute == false)
+    }
+}
+
+
+// MARK: - Accuracy rules (ties, trust, day/night, doubleheaders, Rays 2025)
+
+private func ruleGame(
+    date: Date = Date(timeIntervalSince1970: 1_660_000_000),
+    ballparkId: String = "yankee-stadium", home: String = "nyy", away: String = "bos",
+    homeScore: Int = 5, awayScore: Int = 3, rootedForHome: Bool? = true,
+    weather: AttendedGame.Weather = .clear, status: AttendedGame.Status = .completed,
+    verified: Bool = true, dayNight: String? = nil, gamePk: Int? = nil
+) -> AttendedGame {
+    AttendedGame(
+        id: UUID(), date: date, ballparkId: ballparkId, homeTeamId: home, awayTeamId: away,
+        homeScore: homeScore, awayScore: awayScore, userRootedForHome: rootedForHome,
+        section: "", row: "", seat: "", confirmation: nil,
+        weather: weather, firstPitchTempF: 0, attendance: 0, durationMinutes: 0,
+        highlights: [], milestones: [], pitching: [],
+        companions: "", memory: "", emailSubject: "t", source: "Test",
+        status: status, isVerified: verified, gamePk: gamePk, dayNight: dayNight
+    )
+}
+
+private func mlbResult(pk: Int, at date: Date, home: Int = 147, away: Int = 111) -> MLBGameResult {
+    MLBGameResult(
+        gamePk: pk, date: date, homeMlbId: home, awayMlbId: away,
+        homeScore: 1, awayScore: 0, venueName: "Yankee Stadium", dayNight: "day", isFinal: true
+    )
+}
+
+@MainActor
+struct AccuracyRuleTests {
+
+    @Test func tieIsNeitherWinNorLoss() {
+        let tie = ruleGame(homeScore: 3, awayScore: 3)
+        #expect(tie.isTie)
+        #expect(!tie.userWon && !tie.userLost)
+    }
+
+    @Test func unverifiedOrUpcomingScoresAreNotTrusted() {
+        #expect(ruleGame().hasTrustedScore)
+        #expect(!ruleGame(verified: false).hasTrustedScore)
+        #expect(!ruleGame(status: .upcoming).hasTrustedScore)
+    }
+
+    @Test func dayNightComesFromMLBFlagFirst() {
+        #expect(ruleGame(weather: .clear, dayNight: "night").isNightGame == true)
+        #expect(ruleGame(weather: .night, dayNight: "day").isNightGame == false)
+        #expect(ruleGame(weather: .cloudy).isNightGame == nil, "Cloudy legacy games are unknown, not day")
+        #expect(ruleGame(weather: .dome).isNightGame == nil)
+    }
+
+    @Test func doubleheaderPicksTheGameClosestToTicketTime() {
+        let cal = Calendar(identifier: .gregorian)
+        let day = DateComponents(calendar: cal, timeZone: TimeZone(identifier: "America/New_York"), year: 2024, month: 6, day: 8).date!
+        let game1 = mlbResult(pk: 100, at: day.addingTimeInterval(13 * 3600))
+        let game2 = mlbResult(pk: 200, at: day.addingTimeInterval(19 * 3600))
+        let ticket = ruleGame(date: day.addingTimeInterval(19 * 3600 + 600))
+        #expect(DiaryStore.bestMatch(in: [game1, game2], for: ticket)?.gamePk == 200)
+        #expect(DiaryStore.closestInTime([game1, game2], to: day.addingTimeInterval(12 * 3600))?.gamePk == 100)
+    }
+
+    @Test func storedGamePkWinsOverTime() {
+        let day = Date(timeIntervalSince1970: 1_717_800_000)
+        let game1 = mlbResult(pk: 100, at: day)
+        let game2 = mlbResult(pk: 200, at: day.addingTimeInterval(6 * 3600))
+        let pinned = ruleGame(date: day.addingTimeInterval(6 * 3600), gamePk: 100)
+        #expect(DiaryStore.bestMatch(in: [game1, game2], for: pinned)?.gamePk == 100)
+    }
+
+    @Test func bestMatchIgnoresOtherMatchups() {
+        let day = Date(timeIntervalSince1970: 1_717_800_000)
+        let other = mlbResult(pk: 300, at: day, home: 147, away: 141)
+        #expect(DiaryStore.bestMatch(in: [other], for: ruleGame(date: day)) == nil)
+    }
+
+    @Test func rays2025HomeGamesMoveToSteinbrennerField() {
+        let june2025 = DateComponents(calendar: .init(identifier: .gregorian), year: 2025, month: 6, day: 1, hour: 18).date!
+        let june2024 = DateComponents(calendar: .init(identifier: .gregorian), year: 2024, month: 6, day: 1, hour: 18).date!
+        let g2025 = ruleGame(date: june2025, ballparkId: "tropicana-field", home: "tb", away: "nyy")
+        let g2024 = ruleGame(date: june2024, ballparkId: "tropicana-field", home: "tb", away: "nyy")
+        let inbox = UUID()
+        var games: [UUID: [AttendedGame]] = [inbox: [g2025, g2024]]
+        #expect(DiaryStore.migrateRays2025(&games))
+        let moved = games[inbox]!
+        #expect(moved.first { $0.id == g2025.id }?.ballparkId == "steinbrenner-field")
+        #expect(moved.first { $0.id == g2024.id }?.ballparkId == "tropicana-field")
+        #expect(!DiaryStore.migrateRays2025(&games), "Running again changes nothing")
+    }
+
+    @Test func unknownTeamsAndParksDoNotFallBackToRealOnes() {
+        let g = ruleGame(ballparkId: "nowhere", home: "zzz", away: "unknown")
+        #expect(g.homeTeam.id == Team.unknown.id)
+        #expect(g.ballpark.id == Ballpark.unknown.id)
+    }
+
+    @Test func specialVenuesDoNotCountTowardTheQuest() {
+        #expect(Ballpark.all.count == 30)
+        #expect(Ballpark.specialVenues.allSatisfy { v in !Ballpark.all.contains { $0.id == v.id } })
+    }
+}
+
+@MainActor
+struct TrustedStatsStoreTests {
+
+    @Test func unverifiedGamesStayOutOfWinsAndLosses() {
+        let store = DiaryStore()
+        let before = (store.winCount, store.lossCount)
+        let date = DateComponents(calendar: .init(identifier: .gregorian), year: 1989, month: 4, day: 9, hour: 13).date!
+        let added = store.addManualGame(ruleGame(date: date, homeScore: 0, awayScore: 0, verified: false))
+        defer { if let added { store.deleteGame(added.id) } }
+        #expect(added != nil)
+        #expect(store.winCount == before.0)
+        #expect(store.lossCount == before.1)
+    }
+}
+
+// MARK: - Helpers
+
+extension DiaryStore.ManualAddOutcome {
+    /// The saved game when the add succeeded, else nil.
+    var savedGame: AttendedGame? {
+        if case .added(let game) = self { return game }
+        return nil
     }
 }

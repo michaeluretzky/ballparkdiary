@@ -30,7 +30,9 @@ final class DiaryStore {
 
     /// Attended games keyed by the source they came from (shared tickets or
     /// manual entries). The merged diary (`games`) is the union of every value.
-    var gamesByInbox: [UUID: [AttendedGame]] = [:]
+    var gamesByInbox: [UUID: [AttendedGame]] = [:] {
+        didSet { gamesRevision &+= 1 }
+    }
 
     /// Successfully connected sources (shown in the Inboxes tab).
     var connectedInboxes: [ConnectedInbox] = []
@@ -76,10 +78,15 @@ final class DiaryStore {
     /// Cached computed stats — invalidated on save() once the diary exceeds
     /// ~100 games so repeated property access doesn't recompute expensive
     /// aggregates on every view render.
-    private var cachedAchievementList: [Achievement]? = nil
-    private var cachedMilesTraveled: Double? = nil
-    private var cachedVisitedParkSequence: [Ballpark]? = nil
-    private var statsCacheGameCount: Int = 0
+    @ObservationIgnored private var cachedAchievementList: [Achievement]? = nil
+    @ObservationIgnored private var cachedMilesTraveled: Double? = nil
+    @ObservationIgnored private var cachedVisitedParkSequence: [Ballpark]? = nil
+    /// Bumped on every change to the games, so any edit (not just a change in
+    /// the number of games) invalidates the cached stats.
+    @ObservationIgnored private var gamesRevision: Int = 0
+    @ObservationIgnored private var achievementsRevision: Int = -1
+    @ObservationIgnored private var milesRevision: Int = -1
+    @ObservationIgnored private var parkSequenceRevision: Int = -1
 
     private let defaults = UserDefaults.standard
     private let storageKey = "ballparkdiary.state.v2"
@@ -145,25 +152,38 @@ final class DiaryStore {
         games.filter(\.isUpcoming).sorted { $0.date < $1.date }
     }
 
+    /// Finished games whose score was confirmed against MLB. Score-based stats
+    /// (wins, runs, shutouts…) use only these; unverified manual entries still
+    /// count as visits.
+    var scoredGames: [AttendedGame] { completedGames.filter(\.hasTrustedScore) }
+
     var visitedBallparkIds: Set<String> { Set(completedGames.map(\.ballparkId)) }
-    var ballparkCount: Int { visitedBallparkIds.count }
+    /// The 30 current MLB home parks visited (special venues don't count toward the quest).
+    var visitedQuestParkIds: Set<String> {
+        let quest = Set(Ballpark.all.map(\.id))
+        return visitedBallparkIds.intersection(quest)
+    }
+    var ballparkCount: Int { visitedQuestParkIds.count }
     var totalGames: Int { completedGames.count }
-    var totalRuns: Int { completedGames.reduce(0) { $0 + $1.totalRuns } }
-    /// Games where the user explicitly rooted for a team (not neutral).
-    var rootedGames: [AttendedGame] { completedGames.filter { $0.userRootedForHome != nil } }
+    var totalRuns: Int { scoredGames.reduce(0) { $0 + $1.totalRuns } }
+    /// Verified games where the user explicitly rooted for a team (not neutral).
+    var rootedGames: [AttendedGame] { scoredGames.filter { $0.userRootedForHome != nil } }
+    /// Rooted games with a decision — ties count as neither a win nor a loss.
+    var decidedRootedGames: [AttendedGame] { rootedGames.filter { !$0.isTie } }
 
     var winCount: Int { rootedGames.filter(\.userWon).count }
-    var lossCount: Int { rootedGames.count - winCount }
+    var lossCount: Int { rootedGames.filter(\.userLost).count }
     var winPct: Double {
-        guard !rootedGames.isEmpty else { return 0 }
-        return Double(winCount) / Double(rootedGames.count)
+        let decided = winCount + lossCount
+        guard decided > 0 else { return 0 }
+        return Double(winCount) / Double(decided)
     }
 
     var homeRunsWitnessed: Int {
         completedGames.flatMap(\.highlights).filter { $0.kind == .homeRun || $0.kind == .walkoff }.count
     }
 
-    var favoriteTeam: Team { Team.by(id: favoriteTeamId) ?? .yankees }
+    var favoriteTeam: Team { Team.by(id: favoriteTeamId) ?? .unknown }
 
     /// Most-visited ballpark, if any.
     var homeBallpark: Ballpark? {
@@ -177,6 +197,9 @@ final class DiaryStore {
         var seen: [String: Int] = [:]
         for g in completedGames {
             let opp = g.userRootedForHome == true ? g.awayTeamId : g.homeTeamId
+            // At a neutral site with no rooting interest there's no clear "opponent".
+            if g.userRootedForHome == nil && g.ballpark.team.id != g.homeTeamId { continue }
+            guard opp != Team.unknown.id, opp != Team.neutralSite.id else { continue }
             seen[opp, default: 0] += 1
         }
         guard let top = seen.max(by: { $0.value < $1.value }), let team = Team.by(id: top.key) else { return nil }
@@ -184,7 +207,7 @@ final class DiaryStore {
     }
 
     var longestStreak: Int {
-        let chrono = rootedGames.sorted { $0.date < $1.date }
+        let chrono = decidedRootedGames.sorted { $0.date < $1.date }
         var best = 0, run = 0
         for g in chrono { if g.userWon { run += 1; best = max(best, run) } else { run = 0 } }
         return best
@@ -203,9 +226,9 @@ final class DiaryStore {
         return "\(mins) min"
     }
 
-    /// Total miles traveled between ballparks, computed from chronological visits.
+    /// Miles between new ballparks, in the order they were first visited.
     var milesTraveled: Double {
-        if let cached = cachedMilesTraveled, statsCacheGameCount == games.count {
+        if let cached = cachedMilesTraveled, milesRevision == gamesRevision {
             return cached
         }
         let parks = visitedParkSequence
@@ -216,16 +239,14 @@ final class DiaryStore {
             let curr = CLLocation(latitude: parks[i].latitude, longitude: parks[i].longitude)
             total += prev.distance(from: curr) * 0.000621371 // meters to miles
         }
-        if games.count > 100 {
-            cachedMilesTraveled = total
-            statsCacheGameCount = games.count
-        }
+        cachedMilesTraveled = total
+        milesRevision = gamesRevision
         return total
     }
 
     /// Number of distinct calendar years with attended games.
     var seasonsActive: Int {
-        let years = Set(completedGames.map { Calendar.current.component(.year, from: $0.date) })
+        let years = Set(completedGames.map { $0.ballpark.localCalendar.component(.year, from: $0.date) })
         return years.count
     }
 
@@ -237,24 +258,24 @@ final class DiaryStore {
 
     /// Average combined runs per completed game.
     var averageRunsPerGame: Double {
-        guard !completedGames.isEmpty else { return 0 }
-        return Double(totalRuns) / Double(completedGames.count)
+        guard !scoredGames.isEmpty else { return 0 }
+        return Double(totalRuns) / Double(scoredGames.count)
     }
 
-    /// Count of day games attended.
+    /// Count of day games attended (MLB's own day/night flag).
     var dayGameCount: Int {
-        completedGames.filter { $0.weather == .clear || $0.weather == .partlyCloudy || $0.weather == .cloudy }.count
+        completedGames.filter { $0.isNightGame == false }.count
     }
 
-    /// Count of night games attended.
+    /// Count of night games attended (MLB's own day/night flag).
     var nightGameCount: Int {
-        completedGames.filter { $0.weather == .night }.count
+        completedGames.filter { $0.isNightGame == true }.count
     }
 
     /// Month with the best win percentage (minimum 2 games). Returns (monthName, winPct, games).
     var bestMonth: (name: String, winPct: Double, games: Int)? {
-        let grouped = Dictionary(grouping: rootedGames) {
-            Calendar.current.component(.month, from: $0.date)
+        let grouped = Dictionary(grouping: decidedRootedGames) {
+            $0.ballpark.localCalendar.component(.month, from: $0.date)
         }
         var best: (name: String, winPct: Double, games: Int)?
         for (month, games) in grouped where games.count >= 2 {
@@ -268,17 +289,16 @@ final class DiaryStore {
 
     /// Count of 1-run games attended.
     var oneRunGames: Int {
-        completedGames.filter { abs($0.homeScore - $0.awayScore) == 1 }.count
+        scoredGames.filter { abs($0.homeScore - $0.awayScore) == 1 }.count
     }
 
     // MARK: Cool extras
 
     /// Games attended on this calendar day in previous years ("On this day").
     var onThisDayGames: [AttendedGame] {
-        let cal = Calendar(identifier: .gregorian)
-        let today = cal.dateComponents([.month, .day], from: .now)
+        let today = Calendar.current.dateComponents([.month, .day], from: .now)
         return completedGames.filter {
-            let c = cal.dateComponents([.month, .day], from: $0.date)
+            let c = $0.ballpark.localCalendar.dateComponents([.month, .day], from: $0.date)
             return c.month == today.month && c.day == today.day
         }
     }
@@ -287,7 +307,9 @@ final class DiaryStore {
     /// favorite team across games they attended.
     var luckyCharm: (wins: Int, losses: Int, team: Team)? {
         let favorite = favoriteTeam
-        let relevant = completedGames.filter { $0.homeTeamId == favorite.id || $0.awayTeamId == favorite.id }
+        let relevant = scoredGames.filter {
+            !$0.isTie && ($0.homeTeamId == favorite.id || $0.awayTeamId == favorite.id)
+        }
         guard !relevant.isEmpty else { return nil }
         let wins = relevant.filter { g in
             let favHome = g.homeTeamId == favorite.id
@@ -307,15 +329,13 @@ final class DiaryStore {
     /// Achievements: id, unlocked, and the data needed to display the badge.
     /// Order matters — it determines the grid display order.
     var achievementList: [Achievement] {
-        if let cached = cachedAchievementList, statsCacheGameCount == games.count {
+        if let cached = cachedAchievementList, achievementsRevision == gamesRevision {
             return cached
         }
         let result = collectionAchievements + divisionAchievements + gameExperienceAchievements
             + fanDedicationAchievements + roadRivalryAchievements + hiddenAchievements
-        if games.count > 100 {
-            cachedAchievementList = result
-            statsCacheGameCount = games.count
-        }
+        cachedAchievementList = result
+        achievementsRevision = gamesRevision
         return result
     }
 
@@ -326,7 +346,7 @@ final class DiaryStore {
             Achievement(id: "ten_parks", symbol: "building.2.fill", title: "Ten Stadiums", detail: "Visit 10 unique ballparks", unlocked: ballparkCount >= 10, tint: Theme.lights, tier: .free),
             Achievement(id: "twenty_parks", symbol: "map.fill", title: "Road Tripper", detail: "Visit 20 unique ballparks", unlocked: ballparkCount >= 20, tint: Theme.lights, tier: .free),
             Achievement(id: "thirty_parks", symbol: "crown.fill", title: "Pilgrim", detail: "All 30 ballparks visited", unlocked: ballparkCount >= 30, tint: Theme.lights, tier: .free),
-            Achievement(id: "coast", symbol: "globe.americas.fill", title: "Coast to Coast", detail: "AL East + NL West", unlocked: coastToCoast, tint: Theme.grass, tier: .free),
+            Achievement(id: "coast", symbol: "globe.americas.fill", title: "Coast to Coast", detail: "Eastern + Pacific time zone parks", unlocked: coastToCoast, tint: Theme.grass, tier: .free),
         ]
     }
 
@@ -413,10 +433,10 @@ final class DiaryStore {
             Achievement(id: "hid_500hr", symbol: "star.circle.fill", title: "Historic Clout", detail: "Saw a 500th career home run", unlocked: witnessedFamousHRMark(500), tint: Theme.lights, tier: .free, hidden: true),
             Achievement(id: "hid_600hr", symbol: "star.square.fill", title: "Inner Circle", detail: "Saw a 600th career home run", unlocked: witnessedFamousHRMark(600), tint: Theme.lights, tier: .free, hidden: true),
             Achievement(id: "hid_3000hit", symbol: "figure.baseball", title: "Three Thousand", detail: "Witnessed a 3,000th career hit", unlocked: witnessed3000Hit, tint: Theme.grass, tier: .free, hidden: true),
-            Achievement(id: "hid_300k", symbol: "flame.fill", title: "The 300 Club", detail: "Saw a 300-strikeout game", unlocked: witnessed300KStrikeoutGame, tint: Theme.foul, tier: .free, hidden: true),
+            Achievement(id: "hid_300k", symbol: "flame.fill", title: "Strikeout Show", detail: "Saw a 15+ strikeout game", unlocked: witnessed15StrikeoutGame, tint: Theme.foul, tier: .free, hidden: true),
             Achievement(id: "hid_10000", symbol: "clock.badge.fill", title: "Five Digits", detail: "10,000+ minutes at the ballpark", unlocked: totalMinutesWatched >= 10000, tint: Theme.clayDeep, tier: .free, hidden: true),
             Achievement(id: "hid_iron_butt", symbol: "chair.lounge.fill", title: "Iron Butt", detail: "20,000+ minutes — that's two weeks", unlocked: totalMinutesWatched >= 20000, tint: Theme.lights, tier: .free, hidden: true),
-            Achievement(id: "hid_10k_miles", symbol: "globe.americas.fill", title: "Cross-Country", detail: "10,000+ miles traveled between parks", unlocked: milesTraveled >= 10000, tint: Theme.grass, tier: .free, hidden: true),
+            Achievement(id: "hid_10k_miles", symbol: "globe.americas.fill", title: "Cross-Country", detail: "10,000+ miles between new ballparks", unlocked: milesTraveled >= 10000, tint: Theme.grass, tier: .free, hidden: true),
             Achievement(id: "hid_grand_slam", symbol: "baseball.diamond.fill", title: "Grand Salami", detail: "Saw a grand slam live", unlocked: witnessedGrandSlam, tint: Theme.lights, tier: .free, hidden: true),
             Achievement(id: "hid_inside_park", symbol: "figure.run", title: "Inside Job", detail: "Saw an inside-the-park home run", unlocked: witnessedInsideTheParkHR, tint: Theme.clay, tier: .free, hidden: true),
         ]
@@ -449,41 +469,44 @@ final class DiaryStore {
         return al && nl
     }
 
+    /// A park in the Eastern time zone and one in the Pacific time zone.
     var coastToCoast: Bool {
-        let east = visitedBallparkIds.intersection(["yankee-stadium", "fenway-park", "citi-field", "citizens-bank-park"])
-        let west = visitedBallparkIds.intersection(["dodger-stadium", "oracle-park", "petco-park", "angel-stadium"])
-        return !east.isEmpty && !west.isEmpty
+        let parks = visitedBallparkIds.compactMap { Ballpark.by(id: $0) }.filter { !$0.isInternational }
+        let east = parks.contains { $0.timeZone.identifier == "America/New_York" || $0.timeZone.identifier == "America/Detroit" || $0.timeZone.identifier == "America/Toronto" }
+        let west = parks.contains { $0.timeZone.identifier == "America/Los_Angeles" }
+        return east && west
     }
 
     var witnessedWalkoff: Bool {
         completedGames.flatMap(\.highlights).contains { $0.kind == .walkoff }
     }
 
+    /// Innings a game went: the stored linescore count, else the latest
+    /// inning any recorded play happened in.
+    func inningsPlayed(_ g: AttendedGame) -> Int {
+        if let innings = g.innings, innings > 0 { return innings }
+        return g.highlights.compactMap { Int($0.inning.dropFirst()) }.max() ?? 0
+    }
+
     var witnessedExtraInnings: Bool {
-        completedGames.flatMap(\.highlights).contains { h in
-            if let inningNum = Int(h.inning.dropFirst()), inningNum >= 10 { return true }
-            return false
-        }
+        completedGames.contains { inningsPlayed($0) >= 10 }
     }
 
     /// Attended a game that went 15+ innings.
     var witnessedMarathon: Bool {
-        completedGames.flatMap(\.highlights).contains { h in
-            if let inningNum = Int(h.inning.dropFirst()), inningNum >= 15 { return true }
-            return false
-        }
+        completedGames.contains { inningsPlayed($0) >= 15 }
     }
 
     var witnessedBlowout: Bool {
-        completedGames.contains { abs($0.homeScore - $0.awayScore) >= 10 }
+        scoredGames.contains { abs($0.homeScore - $0.awayScore) >= 10 }
     }
 
     var witnessedPitchersDuel: Bool {
-        completedGames.contains { ($0.homeScore + $0.awayScore) <= 2 }
+        scoredGames.contains { ($0.homeScore + $0.awayScore) <= 2 }
     }
 
     var witnessedShutout: Bool {
-        completedGames.contains { $0.homeScore == 0 || $0.awayScore == 0 }
+        scoredGames.contains { $0.homeScore == 0 || $0.awayScore == 0 }
     }
 
     var witnessedSlugfest: Bool {
@@ -494,8 +517,8 @@ final class DiaryStore {
 
     var witnessedSundayDayGame: Bool {
         completedGames.contains { g in
-            let weekday = Calendar.current.component(.weekday, from: g.date)
-            return weekday == 1 && (g.weather == .clear || g.weather == .partlyCloudy || g.weather == .cloudy)
+            let weekday = g.ballpark.localCalendar.component(.weekday, from: g.date)
+            return weekday == 1 && g.isNightGame == false
         }
     }
 
@@ -504,22 +527,29 @@ final class DiaryStore {
     }
 
     var dieHardFan: Bool {
-        let groups = Dictionary(grouping: completedGames) { Calendar.current.component(.year, from: $0.date) }
+        let groups = Dictionary(grouping: completedGames) { $0.ballpark.localCalendar.component(.year, from: $0.date) }
         return groups.values.contains { $0.count >= 10 }
     }
 
     var didBackToBack: Bool {
-        let sorted = completedGames.map(\.date).sorted()
-        guard sorted.count >= 2 else { return false }
-        for i in 1..<sorted.count {
-            let diff = Calendar.current.dateComponents([.day], from: sorted[i-1], to: sorted[i]).day ?? 99
+        // Compare calendar days at each ballpark, not 24-hour gaps: a 7pm game
+        // then a 1pm game the next day is back-to-back.
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC") ?? .gmt
+        let days = Set(completedGames.compactMap { g -> Date? in
+            let c = g.ballpark.localCalendar.dateComponents([.year, .month, .day], from: g.date)
+            return utc.date(from: c)
+        }).sorted()
+        guard days.count >= 2 else { return false }
+        for i in 1..<days.count {
+            let diff = utc.dateComponents([.day], from: days[i-1], to: days[i]).day ?? 99
             if diff == 1 { return true }
         }
         return false
     }
 
     var visitedInternational: Bool {
-        visitedBallparkIds.contains("rogers-centre")
+        visitedBallparkIds.contains { Ballpark.by(id: $0)?.isInternational == true }
     }
 
     var domeDweller: Bool {
@@ -557,7 +587,7 @@ final class DiaryStore {
 
     /// Witnessed a blowout of 15+ runs.
     private var witnessedBlowout15: Bool {
-        completedGames.contains { abs($0.homeScore - $0.awayScore) >= 15 }
+        scoredGames.contains { abs($0.homeScore - $0.awayScore) >= 15 }
     }
 
     /// Saw a no-hitter (from milestones).
@@ -568,7 +598,7 @@ final class DiaryStore {
     /// Saw a perfect game (from milestones).
     private var witnessedPerfectGame: Bool {
         completedGames.flatMap(\.milestones).contains {
-            $0.category == .noHitter && $0.title == "Perfect Game"
+            $0.category == .noHitter && $0.title.contains("Perfect Game")
         }
     }
 
@@ -587,16 +617,13 @@ final class DiaryStore {
     /// Witnessed a 3,000th career hit.
     private var witnessed3000Hit: Bool {
         completedGames.flatMap(\.milestones).contains { m in
-            m.category == .hits && (m.stat.contains("3000") || m.title.contains("3000"))
+            m.category == .hits && m.stat == "Hit #3000"
         }
     }
 
-    /// Saw a pitcher strike out 300+ batters (career milestone, not game).
-    private var witnessed300KStrikeoutGame: Bool {
-        completedGames.flatMap(\.highlights).contains { h in
-            h.kind == .pitching && h.description.contains("K") &&
-            (h.description.contains("300") || h.description.contains("15 K") || h.description.contains("16 K") || h.description.contains("17 K") || h.description.contains("18 K") || h.description.contains("19 K") || h.description.contains("20 K"))
-        }
+    /// Saw a pitcher strike out 15+ batters in one game (from real pitching lines).
+    private var witnessed15StrikeoutGame: Bool {
+        completedGames.contains { g in g.pitching.contains { $0.strikeOuts >= 15 } }
     }
 
     /// Saw a grand slam live.
@@ -641,20 +668,18 @@ final class DiaryStore {
 
     /// Parks visited in chronological order — used to draw journey lines on the map.
     var visitedParkSequence: [Ballpark] {
-        if let cached = cachedVisitedParkSequence, statsCacheGameCount == games.count {
+        if let cached = cachedVisitedParkSequence, parkSequenceRevision == gamesRevision {
             return cached
         }
         let chrono = completedGames.sorted { $0.date < $1.date }
         var seen: Set<String> = []
         let result = chrono.compactMap { game -> Ballpark? in
-            guard !seen.contains(game.ballparkId) else { return nil }
+            guard !seen.contains(game.ballparkId), let park = Ballpark.by(id: game.ballparkId) else { return nil }
             seen.insert(game.ballparkId)
-            return game.ballpark
+            return park
         }
-        if games.count > 100 {
-            cachedVisitedParkSequence = result
-            statsCacheGameCount = games.count
-        }
+        cachedVisitedParkSequence = result
+        parkSequenceRevision = gamesRevision
         return result
     }
 
@@ -704,16 +729,29 @@ final class DiaryStore {
         // common fan pattern, so we require the SAME two teams to match.
         let candidateDay = cal.startOfDay(for: candidate.date)
         let candidateTeams = Set([candidate.homeTeamId, candidate.awayTeamId])
-        for game in games where game.ballparkId == candidate.ballparkId && game.id != candidate.proposedId {
-            let gameTeams = Set([game.homeTeamId, game.awayTeamId])
-            guard candidateTeams == gameTeams else { continue }
-            // If both games have confirmation numbers and they differ, treat
-            // them as separate games even if teams match.
+
+        /// Two entries are clearly different games when both carry confirmation
+        /// numbers that differ, or when they are a doubleheader: same day, both
+        /// with a real start time, at least three hours apart.
+        func clearlyDifferent(_ game: AttendedGame) -> Bool {
             if let gameConf = game.confirmation, !gameConf.trimmingCharacters(in: .whitespaces).isEmpty,
                let candConf = candidate.confirmation, !candConf.trimmingCharacters(in: .whitespaces).isEmpty,
                gameConf != candConf {
-                continue
+                return true
             }
+            let bothTimed = game.date != cal.startOfDay(for: game.date)
+                && candidate.date != candidateDay
+            if bothTimed, cal.isDate(game.date, inSameDayAs: candidate.date),
+               abs(game.date.timeIntervalSince(candidate.date)) >= 3 * 3600 {
+                return true
+            }
+            return false
+        }
+
+        for game in games where game.ballparkId == candidate.ballparkId && game.id != candidate.proposedId {
+            let gameTeams = Set([game.homeTeamId, game.awayTeamId])
+            guard candidateTeams == gameTeams else { continue }
+            if clearlyDifferent(game) { continue }
             let gameDay = cal.startOfDay(for: game.date)
             let diff = abs(gameDay.timeIntervalSince(candidateDay))
             if diff <= 86400 { // ±1 day, same matchup
@@ -725,6 +763,7 @@ final class DiaryStore {
         for game in games where game.id != candidate.proposedId {
             let gameTeams = Set([game.homeTeamId, game.awayTeamId])
             guard candidateTeams == gameTeams else { continue }
+            if clearlyDifferent(game) { continue }
             let gameDay = cal.startOfDay(for: game.date)
             let diff = abs(gameDay.timeIntervalSince(candidateDay))
             if diff <= 3 * 86400 { return game }
@@ -798,21 +837,20 @@ final class DiaryStore {
             batting: mergedSeat.batting,
             companions: mergedSeat.companions, memory: mergedSeat.memory,
             emailSubject: mergedSeat.emailSubject, source: mergedSeat.source,
-            status: mergedSeat.status, isVerified: mergedSeat.isVerified
+            status: mergedSeat.status, isVerified: mergedSeat.isVerified,
+            gamePk: mergedSeat.gamePk, dayNight: mergedSeat.dayNight,
+            gameType: mergedSeat.gameType, innings: mergedSeat.innings,
+            detailsVersion: mergedSeat.detailsVersion
         )
 
         // Try to re-verify against the MLB schedule if the game is completed
         // and has valid team IDs.
         if !merged.isUpcoming {
             let homeMlbId = merged.homeTeam.mlbId
-            let awayMlbId = merged.awayTeam.mlbId
             if homeMlbId > 0 {
                 Task { @MainActor in
                     if let results = try? await MLBStatsService.shared.games(on: merged.date, teamMlbId: homeMlbId) {
-                        let match = results.first {
-                            ($0.homeMlbId == homeMlbId && $0.awayMlbId == awayMlbId) ||
-                            ($0.awayMlbId == homeMlbId && $0.homeMlbId == awayMlbId)
-                        }
+                        let match = DiaryStore.bestMatch(in: results, for: merged)
                         if let match, match.isFinal,
                            let details = await MLBStatsService.shared.details(forGamePk: match.gamePk) {
                             merged = merged.enriched(with: details)
@@ -831,6 +869,26 @@ final class DiaryStore {
         replaceGame(merged)
         flaggedDuplicates.removeAll { $0.id == flagged.id }
         save()
+    }
+
+    /// The MLB result that is this game. Pins the stored gamePk when known;
+    /// otherwise, among games between the same two teams that day (a
+    /// doubleheader has two), picks the one whose start time is closest to the
+    /// ticket's. Never blindly takes the first result.
+    static func bestMatch(in results: [MLBGameResult], for game: AttendedGame) -> MLBGameResult? {
+        if let pk = game.gamePk, let exact = results.first(where: { $0.gamePk == pk }) {
+            return exact
+        }
+        let home = game.homeTeam.mlbId, away = game.awayTeam.mlbId
+        let candidates = results.filter {
+            ($0.homeMlbId == home && $0.awayMlbId == away) || ($0.homeMlbId == away && $0.awayMlbId == home)
+        }
+        return closestInTime(candidates, to: game.date)
+    }
+
+    /// The result whose start time is closest to `date`.
+    static func closestInTime(_ results: [MLBGameResult], to date: Date) -> MLBGameResult? {
+        results.min { abs($0.date.timeIntervalSince(date)) < abs($1.date.timeIntervalSince(date)) }
     }
 
     /// Replace a game in-place by ID, preserving its inbox location.
@@ -998,7 +1056,7 @@ final class DiaryStore {
     func deleteGame(_ id: UUID) {
         for (inboxId, list) in gamesByInbox {
             if list.contains(where: { $0.id == id }) {
-                var updated = list.filter { $0.id != id }
+                let updated = list.filter { $0.id != id }
                 if updated.isEmpty {
                     gamesByInbox.removeValue(forKey: inboxId)
                     connectedInboxes.removeAll { $0.id == inboxId }
@@ -1227,15 +1285,13 @@ final class DiaryStore {
                 // Require the exact matchup (home/away in either order) — never
                 // promote with a different game's score. If the stored opponent
                 // is unknown (mlbId 0), a single result for the team is safe.
-                var match = results.first {
-                    ($0.homeMlbId == teamMlbId && $0.awayMlbId == opponentMlbId) ||
-                    ($0.awayMlbId == teamMlbId && $0.homeMlbId == opponentMlbId)
-                }
+                var match = DiaryStore.bestMatch(in: results, for: game)
                 if match == nil, opponentMlbId <= 0, results.count == 1 {
                     match = results.first
                 }
                 if let match, match.isFinal {
                     let promoted = game.completed(homeScore: match.homeScore, awayScore: match.awayScore)
+                        .pinned(to: match)
                     if let details = await MLBStatsService.shared.details(forGamePk: match.gamePk) {
                         updated[index] = promoted.enriched(with: details)
                     } else {
@@ -1266,14 +1322,14 @@ final class DiaryStore {
                     hadNetworkError = true
                     continue
                 }
-                let match = results.first {
-                    ($0.homeMlbId == teamMlbId && $0.awayMlbId == opponentMlbId) ||
-                    ($0.awayMlbId == teamMlbId && $0.homeMlbId == opponentMlbId)
-                }
-                guard let match, let details = await MLBStatsService.shared.details(forGamePk: match.gamePk) else {
+                _ = opponentMlbId
+                guard
+                    let match = DiaryStore.bestMatch(in: results, for: game), match.isFinal,
+                    let details = await MLBStatsService.shared.details(forGamePk: match.gamePk)
+                else {
                     continue
                 }
-                updated[index] = game.enriched(with: details)
+                updated[index] = game.pinned(to: match).enriched(with: details)
                 didChange = true
             }
             if updated != list { gamesByInbox[inboxId] = updated }
@@ -1297,14 +1353,14 @@ final class DiaryStore {
                     hadNetworkError = true
                     continue
                 }
-                let match = results.first {
-                    ($0.homeMlbId == homeMlbId && $0.awayMlbId == awayMlbId) ||
-                    ($0.awayMlbId == homeMlbId && $0.homeMlbId == awayMlbId)
-                }
+                _ = awayMlbId
+                let match = DiaryStore.bestMatch(in: results, for: game)
                 if let match, match.isFinal {
                     // Found the real game — update with verified data.
                     if let details = await MLBStatsService.shared.details(forGamePk: match.gamePk) {
-                        updated[index] = game.enriched(with: details)
+                        updated[index] = game.completed(homeScore: match.homeScore, awayScore: match.awayScore)
+                            .pinned(to: match)
+                            .enriched(with: details)
                     } else {
                         updated[index] = AttendedGame(
                             id: game.id, date: game.date, ballparkId: game.ballparkId,
@@ -1320,7 +1376,9 @@ final class DiaryStore {
                             batting: game.batting,
                             companions: game.companions, memory: game.memory,
                             emailSubject: game.emailSubject, source: game.source,
-                            status: .completed, isVerified: true
+                            status: .completed, isVerified: true,
+                            gamePk: match.gamePk,
+                            dayNight: match.dayNight.isEmpty ? game.dayNight : match.dayNight.lowercased()
                         )
                     }
                     didChange = true
@@ -1347,16 +1405,16 @@ final class DiaryStore {
             let match: MLBGameResult?
             if let opponent = candidate.opponentMlbId {
                 // Require the exact matchup — home/away in either order.
-                match = results.first { result in
+                // In a doubleheader, take the game closest to the ticket's time.
+                match = DiaryStore.closestInTime(results.filter { result in
                     (result.homeMlbId == candidate.teamMlbId && result.awayMlbId == opponent) ||
                     (result.awayMlbId == candidate.teamMlbId && result.homeMlbId == opponent)
-                }
+                }, to: date)
             } else {
-                // Only one team known: a team plays at most one opponent per day,
-                // so a single game on this exact date is unambiguous.
-                match = results.first { result in
+                // Only one team known: same day, same team — closest start time.
+                match = DiaryStore.closestInTime(results.filter { result in
                     result.homeMlbId == candidate.teamMlbId || result.awayMlbId == candidate.teamMlbId
-                }
+                }, to: date)
             }
 
             if let match {
@@ -1528,16 +1586,17 @@ final class DiaryStore {
     /// Build per-year season recaps for Ballpark Wrapped.
     var seasonRecaps: [SeasonRecap] {
         let grouped = Dictionary(grouping: completedGames) {
-            Calendar.current.component(.year, from: $0.date)
+            $0.ballpark.localCalendar.component(.year, from: $0.date)
         }
         return grouped.map { year, games in
-            let rooted = games.filter { $0.userRootedForHome != nil }
+            // Only verified scores count toward the record; ties count for neither.
+            let rooted = games.filter { $0.userRootedForHome != nil && $0.hasTrustedScore }
             let wins = rooted.filter(\.userWon).count
-            let losses = rooted.count - wins
+            let losses = rooted.filter(\.userLost).count
             let parks = Set(games.map(\.ballparkId)).count
             let minutes = games.reduce(0) { $0 + $1.durationMinutes }
             let milestone = games.flatMap(\.milestones).first
-            let bestGame = games.sorted { $0.totalRuns > $1.totalRuns }.first
+            let bestGame = games.filter(\.hasTrustedScore).sorted { $0.totalRuns > $1.totalRuns }.first
             return SeasonRecap(
                 year: year, gameCount: games.count,
                 wins: wins, losses: losses,
@@ -1692,7 +1751,22 @@ final class DiaryStore {
         let pairs: [(UUID, [AttendedGame])] = snapshot.gamesByInbox.compactMap { key, value in
             UUID(uuidString: key).map { ($0, value) }
         }
-        gamesByInbox = Dictionary(pairs, uniquingKeysWith: { first, _ in first })
+        var games = Dictionary(pairs, uniquingKeysWith: { first, _ in first })
+        let migrated = DiaryStore.migrateRays2025(&games)
+        gamesByInbox = games
+        if migrated, let encoded = try? JSONEncoder().encode(Snapshot(
+            schemaVersion: Self.currentSchemaVersion,
+            favoriteTeamId: snapshot.favoriteTeamId,
+            hasPickedFavorite: snapshot.hasPickedFavorite,
+            hasCompletedOnboarding: snapshot.hasCompletedOnboarding,
+            hasAcceptedTerms: snapshot.hasAcceptedTerms,
+            inboxes: snapshot.inboxes,
+            gamesByInbox: Dictionary(uniqueKeysWithValues: games.map { ($0.key.uuidString, $0.value) }),
+            droppedCandidates: snapshot.droppedCandidates,
+            flaggedDuplicates: snapshot.flaggedDuplicates
+        )) {
+            try? encoded.write(to: diaryFileURL, options: .atomic)
+        }
         droppedCandidates = snapshot.droppedCandidates
         flaggedDuplicates = snapshot.flaggedDuplicates
     }
@@ -1739,9 +1813,9 @@ struct FlaggedDuplicate: Identifiable, Codable, Hashable {
     let existingGameId: UUID
     let detectedAt: Date
 
-    var candidateHomeTeam: Team { Team.by(id: candidateHomeTeamId) ?? .yankees }
-    var candidateAwayTeam: Team { Team.by(id: candidateAwayTeamId) ?? .redSox }
-    var candidateBallpark: Ballpark { Ballpark.by(id: candidateBallparkId) ?? Ballpark.all[0] }
+    var candidateHomeTeam: Team { Team.by(id: candidateHomeTeamId) ?? .unknown }
+    var candidateAwayTeam: Team { Team.by(id: candidateAwayTeamId) ?? .unknown }
+    var candidateBallpark: Ballpark { Ballpark.by(id: candidateBallparkId) ?? Ballpark.unknown }
 
     /// Formatted matchup string for display.
     var matchupLabel: String {

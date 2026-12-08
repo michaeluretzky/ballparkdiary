@@ -45,6 +45,21 @@ nonisolated struct GameDetails: Sendable, Hashable {
     let homeRuns: [HomeRunPlay]
     let pitching: [PitchingLine]
     let batting: [BattingLine]
+    /// "R" regular season, "P"/"F"/"D"/"L"/"W" postseason, "S" spring, "E" exhibition.
+    var gameType: String = ""
+    /// Innings actually played (9 for a regulation game, 10+ for extras).
+    var innings: Int = 0
+    var walkOff: WalkOffPlay? = nil
+    var homeErrors: Int = 0
+    var awayErrors: Int = 0
+    /// Exact regular-season career hits through this game, keyed by batter id.
+    var careerHits: [Int: Int] = [:]
+}
+
+nonisolated struct WalkOffPlay: Sendable, Hashable {
+    let inning: Int
+    let description: String
+    let teamMlbId: Int
 }
 
 nonisolated struct ScoringPlay: Sendable, Hashable {
@@ -226,9 +241,9 @@ nonisolated final class MLBStatsService: Sendable {
 
     /// Fetch verified facts, scoring plays and pitching lines for a finished
     /// game's live feed. Returns nil on any network/parse failure so callers can
-    /// fall back to the bare score. Home-run plays are annotated with the
-    /// batter's exact career home-run total at the time, enabling milestone
-    /// detection (e.g. "chasing 700").
+    /// fall back to the bare score. Career totals used for milestones are
+    /// counted *through this game* from regular-season game logs; when that
+    /// lookup fails they stay nil (no milestone beats a wrong one).
     func details(forGamePk gamePk: Int) async -> GameDetails? {
         guard let url = URL(string: "https://statsapi.mlb.com/api/v1.1/game/\(gamePk)/feed/live") else {
             return nil
@@ -243,17 +258,22 @@ nonisolated final class MLBStatsService: Sendable {
         let awayId = feed.gameData.teams.away.id ?? 0
         let info = feed.gameData.gameInfo
         let weather = feed.gameData.weather
+        let gameType = feed.gameData.game?.type ?? ""
+        let isRegularSeason = gameType == "R"
+        let gameDateTime = Self.gameDate(from: feed.gameData.datetime?.dateTime)
+        let officialDate = feed.gameData.datetime?.officialDate
+            ?? gameDateTime.map { Self.dateFormatter.string(from: $0) } ?? ""
+        let season = Int(feed.gameData.game?.season ?? "")
+            ?? Int(officialDate.prefix(4))
+            ?? Calendar(identifier: .gregorian).component(.year, from: gameDateTime ?? .now)
+        let context = CareerContext(gamePk: gamePk, officialDate: officialDate, season: season)
 
         var scoringPlays: [ScoringPlay] = []
-        var homeRuns: [HomeRunPlay] = []
-        var careerCache: [Int: Int] = [:]   // batterId -> career HR before this season
+        var rawHomeRuns: [(inning: Int, half: String, batter: String, batterId: Int, team: Int, rbi: Int, desc: String, nthInGame: Int)] = []
+        var hrCountInGame: [Int: Int] = [:]
 
-        let season = Calendar(identifier: .gregorian).component(
-            .year,
-            from: Self.gameDate(from: feed.gameData.datetime?.dateTime) ?? .now
-        )
-
-        for play in feed.liveData.plays.allPlays {
+        let allPlays = feed.liveData.plays.allPlays
+        for play in allPlays {
             guard let result = play.result, let about = play.about else { continue }
             let half = about.halfInning ?? "top"
             let inning = about.inning ?? 0
@@ -269,40 +289,46 @@ nonisolated final class MLBStatsService: Sendable {
                 ))
             }
 
-            if result.eventType == "home_run", let batter = play.matchup?.batter {
-                let seasonNumber = Self.parseSeasonHomeRun(from: desc)
-                var careerTotal: Int? = nil
-                if let batterId = batter.id, let seasonNumber {
-                    let before: Int
-                    if let cached = careerCache[batterId] {
-                        before = cached
-                    } else {
-                        before = await careerHomeRuns(playerId: batterId, beforeSeason: season)
-                        careerCache[batterId] = before
-                    }
-                    if before > 0 { careerTotal = before + seasonNumber }
-                }
-                homeRuns.append(HomeRunPlay(
-                    inning: inning, halfInning: half,
-                    batter: batter.fullName ?? "", batterMlbId: batter.id ?? 0,
-                    battingTeamMlbId: battingTeam, rbi: result.rbi ?? 1,
-                    seasonHomeRunNumber: seasonNumber, careerHomeRunTotal: careerTotal,
-                    description: desc
-                ))
+            if result.eventType == "home_run", let batter = play.matchup?.batter, let batterId = batter.id {
+                hrCountInGame[batterId, default: 0] += 1
+                rawHomeRuns.append((inning, half, batter.fullName ?? "", batterId, battingTeam, result.rbi ?? 1, desc, hrCountInGame[batterId] ?? 1))
+            }
+        }
+
+        // Walk-off: the final play, bottom of the 9th or later, flips a tie or
+        // deficit into a home-team lead.
+        var walkOff: WalkOffPlay? = nil
+        let completePlays = allPlays.filter { $0.result?.homeScore != nil && $0.about != nil }
+        if let last = completePlays.last,
+           let about = last.about, (about.halfInning ?? "") == "bottom", (about.inning ?? 0) >= 9,
+           let finalHome = last.result?.homeScore, let finalAway = last.result?.awayScore,
+           finalHome > finalAway {
+            let previous = completePlays.dropLast().last
+            let beforeHome = previous?.result?.homeScore ?? 0
+            let beforeAway = previous?.result?.awayScore ?? 0
+            if beforeHome <= beforeAway {
+                walkOff = WalkOffPlay(
+                    inning: about.inning ?? 9,
+                    description: last.result?.description ?? "",
+                    teamMlbId: homeId
+                )
             }
         }
 
         var pitching: [PitchingLine] = []
         var batting: [BattingLine] = []
+        var seenBatters = Set<Int>()
         let winnerId = feed.liveData.decisions?.winner?.id
         for (side, teamMlbId) in [(feed.liveData.boxscore.teams.away, awayId), (feed.liveData.boxscore.teams.home, homeId)] {
             for bid in side.batters ?? [] {
                 guard
+                    !seenBatters.contains(bid),
                     let player = side.players["ID\(bid)"],
                     let stat = player.stats?.batting,
                     let orderString = player.battingOrder,
                     let order = Int(orderString)
                 else { continue }
+                seenBatters.insert(bid)
                 batting.append(BattingLine(
                     name: player.person?.fullName ?? "",
                     playerMlbId: bid,
@@ -347,27 +373,89 @@ nonisolated final class MLBStatsService: Sendable {
             }
         }
 
-        // Enrich notable pitchers with career totals for milestone detection.
-        for i in pitching.indices {
-            let line = pitching[i]
-            let notable = line.isWinner || line.saves > 0 || line.strikeOuts >= 6 || line.completeGames >= 1
-            guard notable else { continue }
-            let totals = await careerPitchingTotals(playerId: line.playerMlbId, beforeSeason: season)
-            let inGameWins: Int = line.isWinner ? 1 : 0
-            pitching[i] = PitchingLine(
-                name: line.name, playerMlbId: line.playerMlbId, teamMlbId: line.teamMlbId,
-                inningsPitched: line.inningsPitched, hits: line.hits, runs: line.runs,
-                earnedRuns: line.earnedRuns, walks: line.walks, strikeOuts: line.strikeOuts,
-                hitBatsmen: line.hitBatsmen, homeRunsAllowed: line.homeRunsAllowed,
-                pitches: line.pitches, battersFaced: line.battersFaced,
-                completeGames: line.completeGames, shutouts: line.shutouts,
-                saves: line.saves, losses: line.losses,
-                holds: line.holds, blownSaves: line.blownSaves,
-                isWinner: line.isWinner,
-                careerWins: totals.wins > 0 ? totals.wins + inGameWins : nil,
-                careerSaves: totals.saves > 0 ? totals.saves + line.saves : nil,
-                careerStrikeouts: totals.strikeouts > 0 ? totals.strikeouts + line.strikeOuts : nil
-            )
+        // Career totals (regular season only — postseason and spring games
+        // neither count nor trigger career milestones).
+        var homeRuns: [HomeRunPlay] = []
+        var careerHits: [Int: Int] = [:]
+        if isRegularSeason {
+            // Hitting: batters who homered, plus batters with hits near a hit mark.
+            var hittingIds = Set(rawHomeRuns.map(\.batterId))
+            for line in batting where line.hits > 0 { hittingIds.insert(line.playerMlbId) }
+            let hitting = await withTaskGroup(of: (Int, CareerTotals?).self) { group -> [Int: CareerTotals] in
+                for id in hittingIds {
+                    let needsHR = rawHomeRuns.contains { $0.batterId == id }
+                    group.addTask {
+                        (id, await self.careerTotalsThroughGame(playerId: id, group: "hitting", context: context, alwaysExact: needsHR))
+                    }
+                }
+                var out: [Int: CareerTotals] = [:]
+                for await (id, totals) in group { if let totals { out[id] = totals } }
+                return out
+            }
+            let gameHRs = Dictionary(grouping: rawHomeRuns, by: \.batterId).mapValues(\.count)
+            for hr in rawHomeRuns {
+                var careerTotal: Int? = nil
+                if let totals = hitting[hr.batterId], totals.exact {
+                    // Total through the game minus the homers he hit later in it.
+                    let after = totals.homeRuns - ((gameHRs[hr.batterId] ?? 0) - hr.nthInGame)
+                    if after > 0 { careerTotal = after }
+                }
+                homeRuns.append(HomeRunPlay(
+                    inning: hr.inning, halfInning: hr.half,
+                    batter: hr.batter, batterMlbId: hr.batterId,
+                    battingTeamMlbId: hr.team, rbi: hr.rbi,
+                    seasonHomeRunNumber: Self.parseSeasonHomeRun(from: hr.desc),
+                    careerHomeRunTotal: careerTotal,
+                    description: hr.desc
+                ))
+            }
+            for (id, totals) in hitting where totals.exact && totals.hits > 0 {
+                careerHits[id] = totals.hits
+            }
+
+            // Pitching: notable lines only.
+            let notableIds = pitching.filter {
+                $0.isWinner || $0.saves > 0 || $0.strikeOuts >= 6 || $0.completeGames >= 1
+            }.map(\.playerMlbId)
+            let pitchingTotals = await withTaskGroup(of: (Int, CareerTotals?).self) { group -> [Int: CareerTotals] in
+                for id in Set(notableIds) {
+                    group.addTask {
+                        (id, await self.careerTotalsThroughGame(playerId: id, group: "pitching", context: context, alwaysExact: false))
+                    }
+                }
+                var out: [Int: CareerTotals] = [:]
+                for await (id, totals) in group { if let totals { out[id] = totals } }
+                return out
+            }
+            for i in pitching.indices {
+                let line = pitching[i]
+                guard let totals = pitchingTotals[line.playerMlbId], totals.exact else { continue }
+                pitching[i] = PitchingLine(
+                    name: line.name, playerMlbId: line.playerMlbId, teamMlbId: line.teamMlbId,
+                    inningsPitched: line.inningsPitched, hits: line.hits, runs: line.runs,
+                    earnedRuns: line.earnedRuns, walks: line.walks, strikeOuts: line.strikeOuts,
+                    hitBatsmen: line.hitBatsmen, homeRunsAllowed: line.homeRunsAllowed,
+                    pitches: line.pitches, battersFaced: line.battersFaced,
+                    completeGames: line.completeGames, shutouts: line.shutouts,
+                    saves: line.saves, losses: line.losses,
+                    holds: line.holds, blownSaves: line.blownSaves,
+                    isWinner: line.isWinner,
+                    careerWins: totals.wins > 0 ? totals.wins : nil,
+                    careerSaves: totals.saves > 0 ? totals.saves : nil,
+                    careerStrikeouts: totals.strikeouts > 0 ? totals.strikeouts : nil
+                )
+            }
+        } else {
+            homeRuns = rawHomeRuns.map { hr in
+                HomeRunPlay(
+                    inning: hr.inning, halfInning: hr.half,
+                    batter: hr.batter, batterMlbId: hr.batterId,
+                    battingTeamMlbId: hr.team, rbi: hr.rbi,
+                    seasonHomeRunNumber: Self.parseSeasonHomeRun(from: hr.desc),
+                    careerHomeRunTotal: nil,
+                    description: hr.desc
+                )
+            }
         }
 
         // Lineup order within each team: slot 1–9, subs after the starter they replaced.
@@ -375,6 +463,7 @@ nonisolated final class MLBStatsService: Sendable {
             $0.teamMlbId != $1.teamMlbId ? $0.teamMlbId < $1.teamMlbId : $0.battingOrder < $1.battingOrder
         }
 
+        let linescore = feed.liveData.linescore
         return GameDetails(
             attendance: info?.attendance ?? 0,
             durationMinutes: info?.gameDurationMinutes ?? 0,
@@ -383,68 +472,90 @@ nonisolated final class MLBStatsService: Sendable {
             dayNight: feed.gameData.datetime?.dayNight ?? "night",
             homeMlbId: homeId, awayMlbId: awayId,
             scoringPlays: scoringPlays, homeRuns: homeRuns, pitching: pitching,
-            batting: batting
+            batting: batting,
+            gameType: gameType,
+            innings: linescore?.currentInning ?? 0,
+            walkOff: walkOff,
+            homeErrors: linescore?.teams?.home?.errors ?? 0,
+            awayErrors: linescore?.teams?.away?.errors ?? 0,
+            careerHits: careerHits
         )
     }
 
-    /// Sum a player's regular-season home runs across every season *before*
-    /// `season`, so adding the in-season home-run number gives the exact career
-    /// total at the moment of a homer. Combined multi-stint rows (no team id)
-    /// are skipped so traded-player seasons aren't double counted. Returns 0 if
-    /// the lookup fails.
-    private func careerHomeRuns(playerId: Int, beforeSeason season: Int) async -> Int {
-        guard
-            let url = URL(string: "https://statsapi.mlb.com/api/v1/people/\(playerId)/stats?stats=yearByYear&group=hitting"),
-            let (data, _) = try? await Self.session.data(from: url),
-            let response = try? JSONDecoder().decode(YearByYearResponse.self, from: data),
-            let splits = response.stats.first?.splits
-        else { return 0 }
-        var total = 0
-        for split in splits {
-            guard split.sport?.id == 1, split.team?.id != nil else { continue }
-            guard let year = Int(split.season ?? ""), year < season else { continue }
-            total += split.stat?.homeRuns ?? 0
-        }
-        return total
+    /// Identifies the game career totals are counted through.
+    private struct CareerContext: Sendable {
+        let gamePk: Int
+        let officialDate: String   // yyyy-MM-dd
+        let season: Int
     }
 
-    /// Career pitching totals (wins, saves, strikeouts) accumulated *before*
-    /// `season`, so the current-season game stats can be added on top. Returns
-    /// zeros if the lookup fails.
-    func careerPitchingTotals(playerId: Int, beforeSeason season: Int) async -> (wins: Int, saves: Int, strikeouts: Int) {
-        guard
-            let url = URL(string: "https://statsapi.mlb.com/api/v1/people/\(playerId)/stats?stats=yearByYear&group=pitching"),
-            let (data, _) = try? await Self.session.data(from: url),
-            let response = try? JSONDecoder().decode(YearByYearResponse.self, from: data),
-            let splits = response.stats.first?.splits
-        else { return (0, 0, 0) }
-        var wins = 0, saves = 0, strikeouts = 0
-        for split in splits {
-            guard split.sport?.id == 1, split.team?.id != nil else { continue }
-            guard let year = Int(split.season ?? ""), year < season else { continue }
-            wins += split.stat?.wins ?? 0
-            saves += split.stat?.saves ?? 0
-            strikeouts += split.stat?.strikeOuts ?? 0
+    /// Regular-season career totals *through* a specific game (inclusive).
+    /// `exact` is false when only prior seasons were summed because the player
+    /// couldn't be near any milestone this season (saves a request).
+    private struct CareerTotals: Sendable {
+        var homeRuns = 0, hits = 0, wins = 0, saves = 0, strikeouts = 0
+        var exact = true
+
+        mutating func add(_ stat: CareerStat?) {
+            guard let stat else { return }
+            homeRuns += stat.homeRuns ?? 0
+            hits += stat.hits ?? 0
+            wins += stat.wins ?? 0
+            saves += stat.saves ?? 0
+            strikeouts += stat.strikeOuts ?? 0
         }
-        return (wins, saves, strikeouts)
     }
 
-    /// Career hitting totals (hits, stolen bases) accumulated *before* `season`.
-    func careerHittingTotals(playerId: Int, beforeSeason season: Int) async -> (hits: Int, stolenBases: Int) {
+    /// Hit / pitching marks the season-level shortcut checks against.
+    private static let hittingMarks = [100, 200, 300, 400, 500, 600, 660, 700, 714, 755, 762, 800]
+    private static let hitMarks = [2000, 3000, 4000]
+    private static let winMarks = [100, 200, 300, 400]
+    private static let saveMarks = [200, 300, 400, 500, 600]
+    private static let strikeoutMarks = [2000, 3000, 4000, 5000]
+
+    /// Sum prior regular seasons from yearByYear, then add this season's game
+    /// log up to and including `context.gamePk`. Returns nil on any failure.
+    private func careerTotalsThroughGame(playerId: Int, group: String, context: CareerContext, alwaysExact: Bool) async -> CareerTotals? {
         guard
-            let url = URL(string: "https://statsapi.mlb.com/api/v1/people/\(playerId)/stats?stats=yearByYear&group=hitting"),
-            let (data, _) = try? await Self.session.data(from: url),
-            let response = try? JSONDecoder().decode(YearByYearResponse.self, from: data),
-            let splits = response.stats.first?.splits
-        else { return (0, 0) }
-        var hits = 0, stolenBases = 0
-        for split in splits {
+            let url = URL(string: "https://statsapi.mlb.com/api/v1/people/\(playerId)/stats?stats=yearByYear&group=\(group)&gameType=R"),
+            let (data, response) = try? await Self.session.data(from: url),
+            (response as? HTTPURLResponse).map({ (200...299).contains($0.statusCode) }) ?? true,
+            let decoded = try? JSONDecoder().decode(YearByYearResponse.self, from: data)
+        else { return nil }
+        var totals = CareerTotals()
+        for split in decoded.stats.first?.splits ?? [] {
             guard split.sport?.id == 1, split.team?.id != nil else { continue }
-            guard let year = Int(split.season ?? ""), year < season else { continue }
-            hits += split.stat?.hits ?? 0
-            stolenBases += split.stat?.stolenBases ?? 0
+            guard let year = Int(split.season ?? ""), year < context.season else { continue }
+            totals.add(split.stat)
         }
-        return (hits, stolenBases)
+
+        // Skip the game log when no mark is reachable this season.
+        if !alwaysExact {
+            let reachable: Bool
+            if group == "hitting" {
+                reachable = Self.hitMarks.contains { $0 > totals.hits && $0 - totals.hits <= 270 }
+            } else {
+                reachable = Self.winMarks.contains { $0 > totals.wins && $0 - totals.wins <= 30 }
+                    || Self.saveMarks.contains { $0 > totals.saves && $0 - totals.saves <= 70 }
+                    || Self.strikeoutMarks.contains { $0 > totals.strikeouts && $0 - totals.strikeouts <= 400 }
+            }
+            if !reachable { totals.exact = false; return totals }
+        }
+
+        guard
+            let logURL = URL(string: "https://statsapi.mlb.com/api/v1/people/\(playerId)/stats?stats=gameLog&group=\(group)&season=\(context.season)&gameType=R"),
+            let (logData, logResponse) = try? await Self.session.data(from: logURL),
+            (logResponse as? HTTPURLResponse).map({ (200...299).contains($0.statusCode) }) ?? true,
+            let log = try? JSONDecoder().decode(YearByYearResponse.self, from: logData)
+        else { return nil }
+        let splits = log.stats.first?.splits ?? []
+        if let index = splits.firstIndex(where: { $0.game?.gamePk == context.gamePk }) {
+            for split in splits[...index] { totals.add(split.stat) }
+        } else {
+            // This game isn't in the log yet — never guess its contribution.
+            return nil
+        }
+        return totals
     }
 
     /// Pick the official box-office link from a game's hydrated ticket blocks.
@@ -505,17 +616,23 @@ nonisolated final class MLBStatsService: Sendable {
         let weather: WeatherBlock?
         let gameInfo: GameInfoBlock?
         let datetime: DateTimeBlock?
+        let game: GameMetaBlock?
     }
+    private struct GameMetaBlock: Decodable { let type: String?; let season: String? }
     private struct FeedTeams: Decodable { let home: FeedTeam; let away: FeedTeam }
     private struct FeedTeam: Decodable { let id: Int? }
     private struct WeatherBlock: Decodable { let condition: String?; let temp: String?; let wind: String? }
     private struct GameInfoBlock: Decodable { let attendance: Int?; let gameDurationMinutes: Int? }
-    private struct DateTimeBlock: Decodable { let dateTime: String?; let dayNight: String? }
+    private struct DateTimeBlock: Decodable { let dateTime: String?; let dayNight: String?; let officialDate: String? }
     private struct LiveDataBlock: Decodable {
         let plays: PlaysBlock
         let boxscore: BoxscoreBlock
         let decisions: DecisionsBlock?
+        let linescore: LinescoreBlock?
     }
+    private struct LinescoreBlock: Decodable { let currentInning: Int?; let teams: LinescoreTeams? }
+    private struct LinescoreTeams: Decodable { let home: LinescoreTeam?; let away: LinescoreTeam? }
+    private struct LinescoreTeam: Decodable { let runs: Int?; let hits: Int?; let errors: Int? }
     private struct DecisionsBlock: Decodable { let winner: PersonRef? }
     private struct PersonRef: Decodable { let id: Int?; let fullName: String? }
     private struct PlaysBlock: Decodable { let allPlays: [PlayBlock] }
@@ -529,6 +646,8 @@ nonisolated final class MLBStatsService: Sendable {
         let eventType: String?
         let description: String?
         let rbi: Int?
+        let homeScore: Int?
+        let awayScore: Int?
     }
     private struct PlayAbout: Decodable { let halfInning: String?; let inning: Int? }
     private struct PlayMatchup: Decodable { let batter: PersonRef? }
@@ -590,7 +709,10 @@ nonisolated final class MLBStatsService: Sendable {
         let sport: SportRef?
         let team: TeamRefHR?
         let stat: CareerStat?
+        let date: String?
+        let game: GameRefHR?
     }
+    private struct GameRefHR: Decodable { let gamePk: Int? }
     private struct SportRef: Decodable { let id: Int? }
     private struct TeamRefHR: Decodable { let id: Int? }
     /// Unified career stat covering both hitting and pitching year-by-year rows.
@@ -630,3 +752,4 @@ nonisolated final class MLBStatsService: Sendable {
     }
     private struct TeamRef: Decodable { let id: Int? }
 }
+

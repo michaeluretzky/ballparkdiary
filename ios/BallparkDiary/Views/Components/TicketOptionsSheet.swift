@@ -75,6 +75,7 @@ struct TicketOptionsSheet: View {
                         .background(Circle().fill(Color.white.opacity(0.06)))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Close")
             }
             .padding(.top, 18)
             .padding(.horizontal, 20)

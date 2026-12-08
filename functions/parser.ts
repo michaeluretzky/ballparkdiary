@@ -31,14 +31,21 @@ export function detectCandidate(input: {
   from: string;
   text: string;
   receivedAt: Date;
+  /** When the provider says the email was sent (Date header), if known. */
+  sentAt?: Date | null;
 }): DetectedCandidate | null {
   const haystack = `${input.subject} ${input.text}`;
   const teams = matchedTeams(haystack);
   const primary = teams[0];
   if (primary === undefined) return null;
 
-  // NEVER use input.receivedAt — only dates actually in the ticket text.
-  const dates = dedupedByDay(extractDates(haystack));
+  // The game date always comes from the ticket text. The email's sent date
+  // only decides the year for dates written without one ("Sat 4/12").
+  const sentAt = forwardedSentDate(input.text) ?? validDate(input.sentAt) ?? input.receivedAt;
+  // Header lines of a forwarded message ("Date: Fri, Dec 5, 2026") are when
+  // the email was sent, not when the game is — never read them as game dates.
+  const ticketText = `${input.subject} ${input.text.replace(/^\s*(?:>\s*)?(?:Date|Sent)\s*:.*$/gim, "")}`;
+  const dates = dedupedByDay(extractDates(ticketText, sentAt));
   if (dates.length === 0) return null;
 
   const seats = extractSeatInfo(haystack);
@@ -109,15 +116,44 @@ const MONTHS: Record<string, number> = {
 /** Days in each month (non-leap). Used to validate bare numeric M/D. */
 const DAYS_IN_MONTH = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 
-function extractDates(rawText: string): Date[] {
+function validDate(d: Date | null | undefined): Date | null {
+  return d && !Number.isNaN(d.getTime()) ? d : null;
+}
+
+/** The original "Date:" / "Sent:" line of a forwarded message, if present. */
+export function forwardedSentDate(text: string): Date | null {
+  const m = text.match(/^\s*(?:>\s*)?(?:Date|Sent)\s*:\s*(.+)$/im);
+  if (!m) return null;
+  const cleaned = m[1].replace(/\s+at\s+/i, " ").replace(/\s*\(.*\)\s*$/, "").trim();
+  const parsed = new Date(cleaned);
+  if (Number.isNaN(parsed.getTime())) return null;
+  const y = parsed.getUTCFullYear();
+  return y >= 1980 && y <= 2100 ? parsed : null;
+}
+
+/**
+ * Year for a date written without one, relative to when the email was sent.
+ * Tickets are bought before the game, so a month/day within ~6 weeks before
+ * the send date stays in that year (a receipt or reminder sent after the
+ * game); anything earlier in the calendar belongs to the next season.
+ */
+export function inferYear(month: number, day: number, sentAt: Date): number {
+  const sentYear = sentAt.getUTCFullYear();
+  const candidate = Date.UTC(sentYear, month - 1, day, 19, 0, 0);
+  const sixWeeks = 1000 * 60 * 60 * 24 * 42;
+  return candidate < sentAt.getTime() - sixWeeks ? sentYear + 1 : sentYear;
+}
+
+function extractDates(rawText: string, sentAt: Date = new Date()): Date[] {
   // Strip seat/section/row ranges so "Seats 11-12" isn't parsed as Nov 12.
   const text = rawText.replace(
     /(?:Section|Sec|Sect|Row|Seats?|Seat)\s*[:-]?\s*\d+\s*[-/]\s*\d+/gi,
     "",
   );
 
-  const now = Date.now();
-  const horizon = now + 1000 * 60 * 60 * 24 * 2; // allow up to 2 days ahead
+  const now = Math.max(Date.now(), sentAt.getTime());
+  // Tickets are often bought months ahead; the app saves those as upcoming.
+  const horizon = now + 1000 * 60 * 60 * 24 * 400;
 
   interface DateHint {
     y: number;
@@ -174,21 +210,13 @@ function extractDates(rawText: string): Date[] {
   // date (with explicit year or spelled-out month) exists.
   const hasQualified = found.some((f) => f.hasExplicitYear);
   if (!hasQualified) {
-    const thisYear = new Date().getUTCFullYear();
     const bareNumeric = /\b(\d{1,2})[/-](\d{1,2})\b/g;
     for (const m of text.matchAll(bareNumeric)) {
       const month = Number(m[1]);
       const day = Number(m[2]);
       if (month < 1 || month > 12 || day < 1 || day > 31) continue;
       if (day > (DAYS_IN_MONTH[month] ?? 31)) continue;
-      // Try current year; if it's in the past, that's the most likely season.
-      const dt = new Date(Date.UTC(thisYear, month - 1, day, 19, 0, 0));
-      if (dt.getTime() <= now) {
-        push(thisYear, month, day, false);
-      } else {
-        // Try previous year
-        push(thisYear - 1, month, day, false);
-      }
+      push(inferYear(month, day, sentAt), month, day, false);
     }
   }
 

@@ -77,7 +77,12 @@ struct DiaryView: View {
                             famousOnly: $famousFilter,
                             availableYears: availableYears,
                             availableTeams: availableTeams,
-                            famousCount: famousGameCount
+                            famousCount: famousGameCount,
+                            isPremium: storeKit.isPremium,
+                            onLocked: {
+                                paywallContext = .famousGame
+                                showPaywall = true
+                            }
                         )
                         .padding(.horizontal, 16)
                         .padding(.top, 4)
@@ -283,7 +288,7 @@ struct DiaryView: View {
 
     private var groupedGames: [(String, [AttendedGame])] {
         let groups = Dictionary(grouping: store.completedGames) { g -> Int in
-            Calendar.current.component(.year, from: g.date)
+            g.ballpark.localCalendar.component(.year, from: g.date)
         }
         return groups
             .sorted { $0.key > $1.key }
@@ -302,7 +307,7 @@ struct DiaryView: View {
                 })
             }.filter { !$0.1.isEmpty }
         }
-        if famousFilter {
+        if famousFilter && storeKit.isPremium {
             result = result.map { group in
                 (group.0, group.1.filter(\.isHistoric))
             }.filter { !$0.1.isEmpty }
@@ -319,7 +324,7 @@ struct DiaryView: View {
                     || g.ballpark.city.lowercased().contains(query)
                     || g.memory.lowercased().contains(query)
                     || g.companions.lowercased().contains(query)
-                    || "\(Calendar.current.component(.year, from: g.date))".contains(query)
+                    || "\(g.ballpark.localCalendar.component(.year, from: g.date))".contains(query)
                 })
             }.filter { !$0.1.isEmpty }
         }
@@ -334,7 +339,7 @@ struct DiaryView: View {
     private var availableYears: [(year: Int, count: Int)] {
         var counts: [Int: Int] = [:]
         for g in store.completedGames {
-            let year = Calendar.current.component(.year, from: g.date)
+            let year = g.ballpark.localCalendar.component(.year, from: g.date)
             counts[year, default: 0] += 1
         }
         return counts.map { (year: $0.key, count: $0.value) }.sorted { $0.year > $1.year }
@@ -791,6 +796,8 @@ private struct DiaryFilterBar: View {
     let availableYears: [(year: Int, count: Int)]
     let availableTeams: [(team: Team, count: Int)]
     let famousCount: Int
+    var isPremium: Bool = true
+    var onLocked: () -> Void = {}
 
     private var yearLabel: String {
         if let y = selectedYear,
@@ -864,12 +871,13 @@ private struct DiaryFilterBar: View {
 
             if famousCount > 0 {
                 Button {
+                    guard isPremium else { onLocked(); return }
                     withAnimation(Theme.Motion.snappy) {
                         famousOnly.toggle()
                     }
                 } label: {
                     HStack(spacing: 6) {
-                        Image(systemName: "star.circle.fill")
+                        Image(systemName: isPremium ? "star.circle.fill" : "lock.fill")
                             .font(.system(size: 11, weight: .bold))
                         Text(famousOnly ? "Famous (\(famousCount))" : "Famous")
                             .font(.system(size: 13, weight: .heavy))
@@ -888,7 +896,8 @@ private struct DiaryFilterBar: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(famousOnly ? "Showing famous games only, \(famousCount) games. Tap to show all." : "Filter for famous games")
+                .accessibilityLabel(!isPremium ? "Famous games filter, requires Pro"
+                    : famousOnly ? "Showing famous games only, \(famousCount) games. Tap to show all." : "Filter for famous games")
             }
 
             Spacer(minLength: 0)

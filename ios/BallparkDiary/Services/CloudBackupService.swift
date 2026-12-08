@@ -37,22 +37,70 @@ final class CloudBackupService {
         }
     }
 
+    /// Result of trying to turn backup on.
+    enum EnableOutcome: Equatable {
+        case enabled
+        /// iCloud already holds a backup (likely from another device). Backup
+        /// stays off until the user picks Restore or Replace — never overwrite it silently.
+        case existingBackupFound(Date?)
+        case iCloudUnavailable
+    }
+
+    /// Whether the device is signed into iCloud.
+    var isICloudAvailable: Bool {
+        FileManager.default.ubiquityIdentityToken != nil
+    }
+
     /// Turn automatic backup on/off. Callers gate this behind Pro.
-    func setEnabled(_ enabled: Bool, currentData: Data?) {
-        isEnabled = enabled
-        defaults.set(enabled, forKey: Self.enabledKey)
+    /// Turning on never overwrites an existing cloud backup unless `replaceExisting`.
+    @discardableResult
+    func setEnabled(_ enabled: Bool, currentData: Data?, replaceExisting: Bool = false) -> EnableOutcome {
         lastError = nil
-        if enabled, let currentData {
+        guard enabled else {
+            isEnabled = false
+            defaults.set(false, forKey: Self.enabledKey)
+            return .enabled
+        }
+        guard isICloudAvailable else {
+            lastError = "Sign into iCloud in Settings to turn on backup."
+            return .iCloudUnavailable
+        }
+        if !replaceExisting, let existing = restoreData(), !existing.isEmpty,
+           existing != currentData, Self.backupHasGames(existing) {
+            return .existingBackupFound(storedBackupDate)
+        }
+        isEnabled = true
+        defaults.set(true, forKey: Self.enabledKey)
+        if let currentData {
             backup(currentData)
         }
+        return .enabled
+    }
+
+    /// True when the backup JSON contains at least one game.
+    nonisolated static func backupHasGames(_ data: Data) -> Bool {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) else { return false }
+        if let dict = obj as? [String: Any] {
+            if let byInbox = dict["gamesByInbox"] as? [String: Any] {
+                return byInbox.values.contains { ($0 as? [Any])?.isEmpty == false }
+            }
+            if let games = dict["games"] as? [Any] { return !games.isEmpty }
+            return true // unknown shape — treat as meaningful, don't overwrite
+        }
+        if let arr = obj as? [Any] { return !arr.isEmpty }
+        return false
     }
 
     /// Write a backup now. Called automatically from DiaryStore.save() while
     /// enabled, and manually from the Profile "Back Up Now" button.
     @discardableResult
     func backup(_ data: Data) -> Bool {
+        guard isICloudAvailable else {
+            lastError = "iCloud isn't available. Sign into iCloud in Settings to keep backing up."
+            return false
+        }
         guard data.count <= Self.maxBackupBytes else {
-            lastError = "Your diary is too large for iCloud key-value backup. Use Export to save a full backup file."
+            lastError = "Your diary has outgrown iCloud backup space, so the last backup (\(lastBackupAt.map { $0.formatted(date: .abbreviated, time: .omitted) } ?? "none") is not current. Use Export to save a full backup file."
             return false
         }
         kv.set(data, forKey: Self.dataKey)

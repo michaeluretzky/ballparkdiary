@@ -14,7 +14,9 @@ struct GameDetailView: View {
     @State private var showPaywall: Bool = false
     @State private var paywallContext: PaywallContext? = nil
     @State private var showEditSheet: Bool = false
-    @State private var hasRenderedShareCard: Bool = false
+    /// Fingerprint of the game the cached share card was rendered from, so an
+    /// edit re-renders it instead of sharing stale details.
+    @State private var renderedShareKey: Int? = nil
     /// Timer-driven fact rotation for the BallparkPanel.
     @State private var factTimer: Timer? = nil
     @State private var factIndex: Int = 0
@@ -196,8 +198,10 @@ struct GameDetailView: View {
     /// Lazily render the share card only when the user first taps share.
     @MainActor
     internal func renderShareCardIfNeeded() {
-        guard !hasRenderedShareCard || shareUIImage == nil else { return }
-        hasRenderedShareCard = true
+        let key = liveGame.hashValue
+        guard renderedShareKey != key || shareUIImage == nil else { return }
+        renderedShareKey = key
+        shareUIImage = nil
         let renderer = ImageRenderer(content: ShareableGameCard(game: liveGame).frame(width: 360, height: 480))
         renderer.scale = UIScreen.main.scale
         if let uiImage = renderer.uiImage {
@@ -652,8 +656,12 @@ private struct BallparkPanel: View {
 
             // Stadium facts strip
             HStack(spacing: 16) {
-                StadiumFact(label: "Capacity", value: park.capacity.formatted(.number))
-                StadiumFact(label: "Opened", value: "\(park.opened)")
+                if park.capacity > 0 {
+                    StadiumFact(label: "Capacity", value: park.capacity.formatted(.number))
+                }
+                if park.opened > 0 {
+                    StadiumFact(label: "Opened", value: "\(park.opened)")
+                }
                 StadiumFact(label: "Surface", value: park.surface)
                 StadiumFact(label: "Roof", value: park.roof.rawValue)
             }

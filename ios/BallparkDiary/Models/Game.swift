@@ -41,6 +41,19 @@ struct AttendedGame: Identifiable, Hashable, Codable {
     /// Whether this game was confirmed against the real MLB box score.
     /// nil for backward-compatible decoding of older saves (treated as verified).
     let isVerified: Bool?
+    /// MLB game id — pins the exact game (doubleheaders share a date).
+    var gamePk: Int?
+    /// MLB's own "day" / "night" flag for the game.
+    var dayNight: String?
+    /// MLB game type: "R" regular season, postseason codes, "S" spring.
+    var gameType: String?
+    /// Innings played (from the linescore), 0/nil when unknown.
+    var innings: Int?
+    /// Version of the detail parser that last enriched this game.
+    var detailsVersion: Int?
+
+    /// Bump when `enriched(with:)` learns new facts so saved games re-fetch.
+    static let currentDetailsVersion = 2
 
     /// Memberwise initializer with `batting` defaulted so existing call sites
     /// and older construction paths keep working unchanged.
@@ -56,7 +69,12 @@ struct AttendedGame: Identifiable, Hashable, Codable {
         batting: [BattingLine]? = nil,
         companions: String, memory: String,
         emailSubject: String, source: String, status: Status?,
-        isVerified: Bool?
+        isVerified: Bool?,
+        gamePk: Int? = nil,
+        dayNight: String? = nil,
+        gameType: String? = nil,
+        innings: Int? = nil,
+        detailsVersion: Int? = nil
     ) {
         self.id = id
         self.date = date
@@ -84,6 +102,22 @@ struct AttendedGame: Identifiable, Hashable, Codable {
         self.source = source
         self.status = status
         self.isVerified = isVerified
+        self.gamePk = gamePk
+        self.dayNight = dayNight
+        self.gameType = gameType
+        self.innings = innings
+        self.detailsVersion = detailsVersion
+    }
+
+    /// Carry the MLB metadata fields over onto a rebuilt copy.
+    private func keepingMetadata(_ copy: AttendedGame) -> AttendedGame {
+        var copy = copy
+        copy.gamePk = gamePk
+        copy.dayNight = dayNight
+        copy.gameType = gameType
+        copy.innings = innings
+        copy.detailsVersion = detailsVersion
+        return copy
     }
 
     /// Resolved status, defaulting older saved games to `.completed`.
@@ -93,15 +127,38 @@ struct AttendedGame: Identifiable, Hashable, Codable {
     /// A ticket for a game that hasn't been played yet — no real score exists.
     var isUpcoming: Bool { gameStatus == .upcoming }
 
-    var ballpark: Ballpark { Ballpark.by(id: ballparkId) ?? Ballpark.all[0] }
-    var homeTeam: Team { Team.by(id: homeTeamId) ?? .yankees }
-    var awayTeam: Team { Team.by(id: awayTeamId) ?? .redSox }
+    var ballpark: Ballpark { Ballpark.by(id: ballparkId) ?? Ballpark.unknown }
+    var homeTeam: Team { Team.by(id: homeTeamId) ?? .unknown }
+    var awayTeam: Team { Team.by(id: awayTeamId) ?? .unknown }
     var totalRuns: Int { homeScore + awayScore }
     var winnerTeam: Team { homeScore > awayScore ? homeTeam : awayTeam }
+    /// A finished game with level scores (suspended / called) — neither side won.
+    var isTie: Bool { homeScore == awayScore }
+    /// The user's team won outright. Ties are never wins.
     var userWon: Bool {
-        guard let rootedForHome = userRootedForHome else { return false }
+        guard let rootedForHome = userRootedForHome, !isTie else { return false }
         let homeWon = homeScore > awayScore
         return rootedForHome ? homeWon : !homeWon
+    }
+    /// The user's team lost outright. Ties are never losses.
+    var userLost: Bool {
+        guard userRootedForHome != nil, !isTie else { return false }
+        return !userWon
+    }
+    /// True when the score is trustworthy enough for stats: finished and
+    /// confirmed against MLB (manual, unverified entries count as visits only).
+    var hasTrustedScore: Bool { !isUpcoming && verified }
+    /// Night game per MLB's flag. Legacy saves fall back to the weather only
+    /// where it was derived from that same flag; otherwise unknown (nil).
+    var isNightGame: Bool? {
+        if let dayNight, !dayNight.isEmpty {
+            return dayNight.lowercased() == "night"
+        }
+        switch weather {
+        case .night: return true
+        case .clear: return false
+        default: return nil
+        }
     }
     /// The team the user was rooting for, if any.
     var rootedTeam: Team? {
@@ -135,11 +192,14 @@ struct AttendedGame: Identifiable, Hashable, Codable {
     /// True when a finished game still needs a detail fetch — either it was
     /// never enriched, or it was enriched before batter box scores existed
     /// (`batting == nil` on legacy saves) and needs a one-time backfill.
-    var needsDetailBackfill: Bool { !isUpcoming && (!isEnriched || batting == nil) }
+    var needsDetailBackfill: Bool {
+        !isUpcoming
+            && (!isEnriched || batting == nil || (detailsVersion ?? 0) < AttendedGame.currentDetailsVersion)
+    }
 
     /// Return a copy with updated seat information.
     func withSeat(section: String, row: String, seat: String) -> AttendedGame {
-        AttendedGame(
+        keepingMetadata(AttendedGame(
             id: id, date: date, ballparkId: ballparkId,
             homeTeamId: homeTeamId, awayTeamId: awayTeamId,
             homeScore: homeScore, awayScore: awayScore,
@@ -152,12 +212,30 @@ struct AttendedGame: Identifiable, Hashable, Codable {
             companions: companions, memory: memory,
             emailSubject: emailSubject, source: source, status: status,
             isVerified: isVerified
-        )
+        ))
+    }
+
+    /// Return a copy filed under a different ballpark (data corrections).
+    func movedTo(ballparkId newParkId: String) -> AttendedGame {
+        keepingMetadata(AttendedGame(
+            id: id, date: date, ballparkId: newParkId,
+            homeTeamId: homeTeamId, awayTeamId: awayTeamId,
+            homeScore: homeScore, awayScore: awayScore,
+            userRootedForHome: userRootedForHome,
+            section: section, row: row, seat: seat, confirmation: confirmation,
+            weather: weather, firstPitchTempF: firstPitchTempF,
+            attendance: attendance, durationMinutes: durationMinutes,
+            highlights: highlights, milestones: milestones, pitching: pitching,
+            batting: batting,
+            companions: companions, memory: memory,
+            emailSubject: emailSubject, source: source, status: status,
+            isVerified: isVerified
+        ))
     }
 
     /// Return a copy with updated memory fields.
     func withMemory(companions: String, memory: String) -> AttendedGame {
-        AttendedGame(
+        keepingMetadata(AttendedGame(
             id: id, date: date, ballparkId: ballparkId,
             homeTeamId: homeTeamId, awayTeamId: awayTeamId,
             homeScore: homeScore, awayScore: awayScore,
@@ -170,13 +248,13 @@ struct AttendedGame: Identifiable, Hashable, Codable {
             companions: companions, memory: memory,
             emailSubject: emailSubject, source: source, status: status,
             isVerified: isVerified
-        )
+        ))
     }
 
     /// Return a copy with the user's rooting interest changed to the given side.
     /// Pass nil to indicate neutral (rooting for neither team).
     func rooting(forHome rootedForHome: Bool?) -> AttendedGame {
-        AttendedGame(
+        keepingMetadata(AttendedGame(
             id: id, date: date, ballparkId: ballparkId,
             homeTeamId: homeTeamId, awayTeamId: awayTeamId,
             homeScore: homeScore, awayScore: awayScore,
@@ -189,12 +267,12 @@ struct AttendedGame: Identifiable, Hashable, Codable {
             companions: companions, memory: memory,
             emailSubject: emailSubject, source: source, status: status,
             isVerified: isVerified
-        )
+        ))
     }
 
     /// Promote an upcoming game to completed once its real final score is known.
     func completed(homeScore: Int, awayScore: Int) -> AttendedGame {
-        AttendedGame(
+        keepingMetadata(AttendedGame(
             id: id, date: date, ballparkId: ballparkId,
             homeTeamId: homeTeamId, awayTeamId: awayTeamId,
             homeScore: homeScore, awayScore: awayScore,
@@ -207,7 +285,7 @@ struct AttendedGame: Identifiable, Hashable, Codable {
             companions: companions, memory: memory,
             emailSubject: emailSubject, source: source, status: .completed,
             isVerified: true
-        )
+        ))
     }
 
     /// Merge verified facts, scoring-play highlights and detected milestones from
@@ -235,8 +313,21 @@ struct AttendedGame: Identifiable, Hashable, Codable {
             batting: details.batting.isEmpty ? (batting ?? []) : details.batting,
             companions: companions, memory: memory,
             emailSubject: emailSubject, source: source, status: .completed,
-            isVerified: true
+            isVerified: true,
+            gamePk: gamePk,
+            dayNight: details.dayNight.isEmpty ? dayNight : details.dayNight.lowercased(),
+            gameType: details.gameType.isEmpty ? gameType : details.gameType,
+            innings: details.innings > 0 ? details.innings : innings,
+            detailsVersion: AttendedGame.currentDetailsVersion
         )
+    }
+
+    /// Copy pinned to an exact MLB game (id + MLB's day/night flag).
+    func pinned(to result: MLBGameResult) -> AttendedGame {
+        var copy = self
+        copy.gamePk = result.gamePk
+        if !result.dayNight.isEmpty { copy.dayNight = result.dayNight.lowercased() }
+        return copy
     }
 
     enum Status: String, Codable { case completed, upcoming }
@@ -293,7 +384,7 @@ struct PlayerMilestone: Identifiable, Hashable, Codable {
     let context: String     // historical context ("Joined a club of 154 players...")
     let inning: String?     // optional inning marker
 
-    var team: Team { Team.by(id: teamId) ?? .yankees }
+    var team: Team { Team.by(id: teamId) ?? .unknown }
 
     enum Category: String, Codable {
         case homeRun
@@ -385,14 +476,34 @@ extension AttendedGame {
             let summary = "\(line.name): \(line.inningsPitched) IP, \(line.hits) H, \(line.runs) R, \(line.strikeOuts) K on \(line.pitches) pitches"
             result.append(Highlight(inning: "P", description: summary, kind: .pitching))
         }
+        if let walkOff = details.walkOff {
+            let text = walkOff.description.isEmpty ? "Walk-off win in the \(ordinal(walkOff.inning))" : walkOff.description
+            result.append(Highlight(inning: "B\(walkOff.inning)", description: text, kind: .walkoff))
+        }
         return result
+    }
+
+    /// Outs recorded from an innings-pitched string ("8.2" → 26).
+    static func outs(fromInningsPitched ip: String) -> Int {
+        let parts = ip.split(separator: ".")
+        let whole = Int(parts.first ?? "") ?? 0
+        let partial = parts.count > 1 ? (Int(parts[1]) ?? 0) : 0
+        return whole * 3 + min(partial, 2)
+    }
+
+    /// First mark crossed by going from `before` (exclusive) to `after` (inclusive).
+    private static func crossedMark(_ marks: [Int], before: Int, after: Int) -> Int? {
+        marks.first { before < $0 && $0 <= after }
     }
 
     static func milestones(from details: GameDetails) -> [PlayerMilestone] {
         var result: [PlayerMilestone] = []
+        // Career totals only exist for regular-season games; the service leaves
+        // them nil otherwise, and this guard keeps older data honest too.
+        let careerEligible = details.gameType.isEmpty || details.gameType == "R"
 
-        // Career home-run milestones (exact total verified against career logs).
-        for hr in details.homeRuns {
+        // Career home-run milestones (exact total through each homer).
+        for hr in details.homeRuns where careerEligible {
             guard let total = hr.careerHomeRunTotal, total > 0 else { continue }
             let teamId = Team.by(mlbId: hr.battingTeamMlbId)?.id ?? ""
             let inning = inningLabel(half: hr.halfInning, inning: hr.inning)
@@ -420,45 +531,116 @@ extension AttendedGame {
             }
         }
 
-        // Pitching gems from complete games, high-strikeout outings,
-        // and career milestones (wins, saves, strikeouts).
+        // Career hit marks (2,000 / 3,000 / 4,000), counted through this game.
+        if careerEligible {
+            for line in details.batting where line.hits > 0 {
+                guard let after = details.careerHits[line.playerMlbId], after > 0 else { continue }
+                let before = after - line.hits
+                guard let mark = crossedMark(famousHitMarks, before: before, after: after) else { continue }
+                let teamId = Team.by(mlbId: line.teamMlbId)?.id ?? ""
+                result.append(PlayerMilestone(
+                    id: UUID(), playerName: line.name, teamId: teamId,
+                    title: "\(ordinal(mark)) Career Hit",
+                    category: .hits, stat: "Hit #\(mark)",
+                    detail: "\(line.name) went \(line.hits)-for-\(line.atBats) and collected career hit #\(mark).",
+                    context: "You were in the building for \(line.name)'s \(ordinal(mark)) career hit.",
+                    inning: nil
+                ))
+            }
+        }
+
+        // Hit for the cycle — single, double, triple and homer in one game.
+        for line in details.batting {
+            let singles = line.hits - line.doubles - line.triples - line.homeRuns
+            guard singles >= 1, line.doubles >= 1, line.triples >= 1, line.homeRuns >= 1 else { continue }
+            let teamId = Team.by(mlbId: line.teamMlbId)?.id ?? ""
+            result.append(PlayerMilestone(
+                id: UUID(), playerName: line.name, teamId: teamId,
+                title: "Hit for the Cycle",
+                category: .cycle,
+                stat: "\(line.hits)-for-\(line.atBats), \(line.rbi) RBI",
+                detail: "\(line.name) singled, doubled, tripled and homered.",
+                context: "The cycle is rarer than a no-hitter. You saw all four.",
+                inning: nil
+            ))
+        }
+
+        // Team-level pitching feats: no-hitters (solo or combined), perfect games.
+        var noHitPitchers = Set<Int>()
+        let teams = Dictionary(grouping: details.pitching, by: \.teamMlbId)
+        for (teamMlbId, lines) in teams.sorted(by: { $0.key < $1.key }) {
+            let totalOuts = lines.reduce(0) { $0 + outs(fromInningsPitched: $1.inningsPitched) }
+            let hits = lines.reduce(0) { $0 + $1.hits }
+            guard totalOuts >= 27, hits == 0, !lines.isEmpty else { continue }
+            let walks = lines.reduce(0) { $0 + $1.walks }
+            let hbp = lines.reduce(0) { $0 + $1.hitBatsmen }
+            let faced = lines.reduce(0) { $0 + $1.battersFaced }
+            let errors = teamMlbId == details.homeMlbId ? details.homeErrors : details.awayErrors
+            let perfect = walks == 0 && hbp == 0 && errors == 0 && faced == totalOuts
+            let teamId = Team.by(mlbId: teamMlbId)?.id ?? ""
+            let strikeOuts = lines.reduce(0) { $0 + $1.strikeOuts }
+            let innings = totalOuts / 3
+            for line in lines { noHitPitchers.insert(line.playerMlbId) }
+
+            if lines.count == 1, let line = lines.first {
+                let pieces = "\(line.inningsPitched) IP, 0 H, \(line.walks) BB, \(line.strikeOuts) K on \(line.pitches) pitches"
+                result.append(PlayerMilestone(
+                    id: UUID(), playerName: line.name, teamId: teamId,
+                    title: perfect ? "Perfect Game" : "No-Hitter",
+                    category: .noHitter,
+                    stat: pieces,
+                    detail: perfect
+                        ? "\(line.name) retired all \(totalOuts) batters he faced."
+                        : "\(line.name) held the opposition hitless: \(pieces).",
+                    context: perfect
+                        ? "No hits, no walks, no errors — nobody reached base. You saw a perfect game."
+                        : "A no-hitter, start to finish. You were there for every out.",
+                    inning: nil
+                ))
+            } else {
+                let names = lines.map(\.name).joined(separator: ", ")
+                result.append(PlayerMilestone(
+                    id: UUID(), playerName: names, teamId: teamId,
+                    title: perfect ? "Combined Perfect Game" : "Combined No-Hitter",
+                    category: .noHitter,
+                    stat: "\(lines.count) pitchers, \(innings) IP, 0 H, \(walks) BB, \(strikeOuts) K",
+                    detail: "\(lines.count) pitchers combined to hold the opposition hitless.",
+                    context: "A combined no-hitter: \(names).",
+                    inning: nil
+                ))
+            }
+        }
+
+        // Individual pitching gems and career milestones (wins, saves, strikeouts).
         for line in details.pitching {
             let teamId = Team.by(mlbId: line.teamMlbId)?.id ?? ""
             let isCompleteGame = line.completeGames >= 1
             let isShutout = line.shutouts >= 1 || (isCompleteGame && line.runs == 0)
+            let lineOuts = outs(fromInningsPitched: line.inningsPitched)
+            let soloOnStaff = (teams[line.teamMlbId]?.count ?? 0) == 1
 
-            // Game-level pitching achievements
-            if isCompleteGame {
-                let noHitter = line.hits == 0
-                let perfect = noHitter && line.walks == 0 && line.hitBatsmen == 0
-                let maddux = isShutout && (1..<100).contains(line.pitches)
-
+            if isCompleteGame, !noHitPitchers.contains(line.playerMlbId) {
+                let maddux = isShutout && soloOnStaff && lineOuts >= 27 && (1..<100).contains(line.pitches)
                 let title: String
-                let category: PlayerMilestone.Category
-                if perfect {
-                    title = "Perfect Game"; category = .noHitter
-                } else if noHitter {
-                    title = "No-Hitter"; category = .noHitter
-                } else if maddux {
-                    title = "Maddux — Sub-100-Pitch Shutout"; category = .milestone
+                if maddux {
+                    title = "Maddux — Sub-100-Pitch Shutout"
                 } else if isShutout {
-                    title = "Complete-Game Shutout"; category = .milestone
+                    title = "Complete-Game Shutout"
                 } else {
-                    title = "\(line.hits)-Hit Complete Game"; category = .milestone
+                    title = "\(line.hits)-Hit Complete Game"
                 }
-
                 let pieces = "\(line.inningsPitched) IP, \(line.hits) H, \(line.runs) R, \(line.walks) BB, \(line.strikeOuts) K on \(line.pitches) pitches"
                 result.append(PlayerMilestone(
                     id: UUID(), playerName: line.name, teamId: teamId,
-                    title: title, category: category,
+                    title: title, category: .milestone,
                     stat: pieces,
                     detail: "\(line.name) went the distance: \(pieces).",
                     context: maddux
-                        ? "A Maddux: a complete-game shutout on under 100 pitches. One of the rarest feats in baseball."
+                        ? "A Maddux: a nine-inning shutout on under 100 pitches. One of the rarest feats in baseball."
                         : "A complete game is rare these days. You saw every pitch.",
                     inning: nil
                 ))
-            } else if line.strikeOuts >= 12 {
+            } else if !isCompleteGame, line.strikeOuts >= 12 {
                 let elite = line.strikeOuts >= 15
                 result.append(PlayerMilestone(
                     id: UUID(), playerName: line.name, teamId: teamId,
@@ -473,19 +655,23 @@ extension AttendedGame {
                 ))
             }
 
-            // Career pitching milestones (wins, saves, strikeouts)
+            guard careerEligible else { continue }
+
+            // Career totals are counted THROUGH this game; a mark counts only
+            // when this game's own contribution carried him across it.
             if let careerW = line.careerWins, careerW > 0 {
-                if famousWinMarks.contains(careerW) {
+                let before = careerW - (line.isWinner ? 1 : 0)
+                if let mark = crossedMark(famousWinMarks, before: before, after: careerW) {
                     result.append(PlayerMilestone(
                         id: UUID(), playerName: line.name, teamId: teamId,
-                        title: "\(ordinal(careerW)) Career Win",
+                        title: "\(ordinal(mark)) Career Win",
                         category: .wins,
-                        stat: "Win #\(careerW)",
-                        detail: "\(line.name) earned \(ordinal(careerW)) career win — \(line.inningsPitched) IP, \(line.hits) H, \(line.earnedRuns) ER.",
-                        context: "Only a handful of pitchers reach \(careerW) wins. You saw history on the mound.",
+                        stat: "Win #\(mark)",
+                        detail: "\(line.name) earned his \(ordinal(mark)) career win — \(line.inningsPitched) IP, \(line.hits) H, \(line.earnedRuns) ER.",
+                        context: "You were there for career win #\(mark).",
                         inning: nil
                     ))
-                } else if let mark = famousWinMarks.first(where: { $0 > careerW && $0 - careerW <= 5 }) {
+                } else if line.isWinner, let mark = famousWinMarks.first(where: { $0 > careerW && $0 - careerW <= 5 }) {
                     result.append(PlayerMilestone(
                         id: UUID(), playerName: line.name, teamId: teamId,
                         title: "Career Win #\(careerW) — \(mark - careerW) to \(mark)",
@@ -498,17 +684,18 @@ extension AttendedGame {
                 }
             }
             if let careerSv = line.careerSaves, careerSv > 0 {
-                if famousSaveMarks.contains(careerSv) {
+                let before = careerSv - line.saves
+                if let mark = crossedMark(famousSaveMarks, before: before, after: careerSv) {
                     result.append(PlayerMilestone(
                         id: UUID(), playerName: line.name, teamId: teamId,
-                        title: "\(ordinal(careerSv)) Career Save",
+                        title: "\(ordinal(mark)) Career Save",
                         category: .milestone,
-                        stat: "Save #\(careerSv)",
-                        detail: "\(line.name) notched \(ordinal(careerSv)) career save.",
-                        context: "The save became an official stat in 1969. Only a select group reaches \(careerSv).",
+                        stat: "Save #\(mark)",
+                        detail: "\(line.name) notched his \(ordinal(mark)) career save.",
+                        context: "The save became an official stat in 1969. Only a select group reaches \(mark).",
                         inning: nil
                     ))
-                } else if let mark = famousSaveMarks.first(where: { $0 > careerSv && $0 - careerSv <= 5 }) {
+                } else if line.saves > 0, let mark = famousSaveMarks.first(where: { $0 > careerSv && $0 - careerSv <= 5 }) {
                     result.append(PlayerMilestone(
                         id: UUID(), playerName: line.name, teamId: teamId,
                         title: "Save #\(careerSv) — \(mark - careerSv) to \(mark)",
@@ -521,17 +708,18 @@ extension AttendedGame {
                 }
             }
             if let careerK = line.careerStrikeouts, careerK > 0 {
-                if famousStrikeoutMarks.contains(careerK) {
+                let before = careerK - line.strikeOuts
+                if let mark = crossedMark(famousStrikeoutMarks, before: before, after: careerK) {
                     result.append(PlayerMilestone(
                         id: UUID(), playerName: line.name, teamId: teamId,
-                        title: "\(ordinal(careerK)) Career Strikeout",
+                        title: "\(ordinal(mark)) Career Strikeout",
                         category: .strikeouts,
-                        stat: "K #\(careerK)",
-                        detail: "\(line.name) recorded \(ordinal(careerK)) career strikeout.",
-                        context: "\(careerK)+ strikeouts puts \(line.name) among the game's all-time greats.",
+                        stat: "K #\(mark)",
+                        detail: "\(line.name) recorded his \(ordinal(mark)) career strikeout.",
+                        context: "\(mark)+ strikeouts puts \(line.name) among the game's all-time greats.",
                         inning: nil
                     ))
-                } else if let mark = famousStrikeoutMarks.first(where: { $0 > careerK && $0 - careerK <= 10 }) {
+                } else if line.strikeOuts > 0, let mark = famousStrikeoutMarks.first(where: { $0 > careerK && $0 - careerK <= 10 }) {
                     result.append(PlayerMilestone(
                         id: UUID(), playerName: line.name, teamId: teamId,
                         title: "Strikeout #\(careerK) — \(mark - careerK) to \(mark)",
@@ -548,7 +736,7 @@ extension AttendedGame {
         return result
     }
 
-    private static func ordinal(_ n: Int) -> String {
+    static func ordinal(_ n: Int) -> String {
         let suffix: String
         let ones = n % 10, tens = (n / 10) % 10
         if tens == 1 { suffix = "th" }
@@ -619,7 +807,9 @@ extension AttendedGame {
             emailSubject: emailSubject,
             source: source,
             status: isFinal ? .completed : .upcoming,
-            isVerified: true
+            isVerified: true,
+            gamePk: result.gamePk,
+            dayNight: result.dayNight.isEmpty ? nil : result.dayNight.lowercased()
         )
     }
 
@@ -639,7 +829,8 @@ extension AttendedGame {
         guard
             let homeTeam = Team.by(mlbId: result.homeMlbId),
             let awayTeam = Team.by(mlbId: result.awayMlbId),
-            let ballpark = Ballpark.by(teamId: homeTeam.id)
+            let ballpark = Ballpark.by(venueName: result.venueName)
+                ?? Ballpark.home(teamId: homeTeam.id, on: result.date)
         else { return nil }
 
         let rootedForHome: Bool?
@@ -686,7 +877,9 @@ extension AttendedGame {
             emailSubject: emailSubject,
             source: source,
             status: isFinal ? .completed : .upcoming,
-            isVerified: true
+            isVerified: true,
+            gamePk: result.gamePk,
+            dayNight: result.dayNight.isEmpty ? nil : result.dayNight.lowercased()
         )
     }
 }

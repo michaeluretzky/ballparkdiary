@@ -98,6 +98,12 @@ extension Team {
     /// Placeholder team for international games — not an MLB team, but used as a
     /// sentinel for games played at non-MLB venues (London, Mexico City, Tokyo, etc.).
     static let international = Team(id: "intl", city: "", name: "International", abbreviation: "INT", logoMark: "🌎", primaryHex: "#1A5276", secondaryHex: "#F5B041")
+    /// Owner of special US venues (Rickwood Field, Bristol, Williamsport) —
+    /// not a team, never in `all`.
+    static let neutralSite = Team(id: "neutral", city: "", name: "Neutral Site", abbreviation: "NEU", logoMark: "⚾", primaryHex: "#2C3E50", secondaryHex: "#C4CED4")
+    /// Shown when a saved team id isn't recognised, instead of silently
+    /// falling back to a real club.
+    static let unknown = Team(id: "unknown", city: "", name: "Unknown team", abbreviation: "—", logoMark: "?", primaryHex: "#4A4A4A", secondaryHex: "#9A9A9A")
 
     static let all: [Team] = [
         yankees, redSox, blueJays, orioles, rays,
@@ -109,7 +115,9 @@ extension Team {
         international
     ]
 
-    static func by(id: String) -> Team? { all.first(where: { $0.id == id }) }
+    static func by(id: String) -> Team? {
+        all.first(where: { $0.id == id }) ?? (id == neutralSite.id ? neutralSite : nil)
+    }
 
     /// Maps our internal slug ids to the numeric team ids used by the public
     /// MLB Stats API (statsapi.mlb.com). Used to enrich scanned games with the
@@ -135,7 +143,8 @@ extension Team {
     /// URL for the team's raster logo spot from MLB's CDN — preferred over SVG
     /// because it loads via AsyncImage with native caching instead of WKWebView.
     func logoSpotURL(size: CGFloat) -> URL? {
-        let pixelSize = Int(size * UIScreen.main.scale)
+        // Fixed 3x keeps one cache key per size on every device.
+        let pixelSize = Int(size * 3)
         return URL(string: "https://midfield.mlbstatic.com/v1/team/\(mlbId)/spots/\(pixelSize)")
     }
 

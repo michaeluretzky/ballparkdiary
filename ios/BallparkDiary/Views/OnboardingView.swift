@@ -333,7 +333,7 @@ private struct OnboardStep: View {
 struct LegalDisclaimer: View {
     var body: some View {
         VStack(spacing: 6) {
-            Text("Tickets you share are read right on your device. Nothing is uploaded, stored on our servers, or shared, and we never ask for your email or account.")
+            Text("Your diary lives on this device. Tickets you share are read on the phone; to fill in scores, the app looks up game details from MLB's public stats service. Your tickets and diary are never sent to our servers. With Pro, you can keep a copy in your own iCloud. We never ask for your email or an account.")
                 .font(.system(size: 10.5))
                 .foregroundStyle(Theme.textMuted)
                 .multilineTextAlignment(.center)

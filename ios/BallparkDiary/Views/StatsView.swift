@@ -516,7 +516,8 @@ private struct RecordCard: View {
 
                 GeometryReader { geo in
                     let totalWidth = geo.size.width
-                    let winRatio = store.rootedGames.isEmpty ? 0 : Double(store.winCount) / Double(store.rootedGames.count)
+                    let decided = store.winCount + store.lossCount
+                    let winRatio = decided == 0 ? 0 : Double(store.winCount) / Double(decided)
                     let winWidth = totalWidth * (animateBar ? winRatio : 0)
                     ZStack(alignment: .leading) {
                         Capsule().fill(Theme.foul.opacity(0.85))
@@ -1368,7 +1369,7 @@ private struct DeepNumbersCard: View {
             HStack(spacing: 0) {
                 DeepStatTile(
                     value: milesString,
-                    label: "Miles traveled",
+                    label: "Miles between parks",
                     icon: "arrow.triangle.swap"
                 )
                 Divider().frame(height: 36).background(Color.white.opacity(0.08))
@@ -1455,9 +1456,10 @@ private struct AchievementDetailSheet: View {
         case "five_parks", "ten_parks", "twenty_parks", "thirty_parks":
             return uniqueParkGames(games)
         case "coast":
-            let east: Set<String> = ["yankee-stadium", "fenway-park", "citi-field", "citizens-bank-park"]
-            let west: Set<String> = ["dodger-stadium", "oracle-park", "petco-park", "angel-stadium"]
-            return uniqueParkGames(games.filter { east.contains($0.ballparkId) || west.contains($0.ballparkId) })
+            let coastZones: Set<String> = ["America/New_York", "America/Detroit", "America/Toronto", "America/Los_Angeles"]
+            return uniqueParkGames(games.filter {
+                !$0.ballpark.isInternational && coastZones.contains($0.ballpark.timeZone.identifier)
+            })
         // ── Division ──
         case "div_ale": return uniqueParkGames(games.filter { divisionParkIds(DiaryStore.alEast).contains($0.ballparkId) })
         case "div_alc": return uniqueParkGames(games.filter { divisionParkIds(DiaryStore.alCentral).contains($0.ballparkId) })
@@ -1470,7 +1472,7 @@ private struct AchievementDetailSheet: View {
         case "iron_fan", "silver_slugger", "century":
             return games
         case "die_hard":
-            let groups = Dictionary(grouping: games) { Calendar.current.component(.year, from: $0.date) }
+            let groups = Dictionary(grouping: games) { $0.ballpark.localCalendar.component(.year, from: $0.date) }
             if let season = groups.first(where: { $0.value.count >= 10 }) {
                 return season.value.sorted { $0.date < $1.date }
             }
@@ -1487,7 +1489,7 @@ private struct AchievementDetailSheet: View {
                     || ($0.awayTeamId == fav.id && $0.userRootedForHome == true)
             }
         case "international":
-            return games.filter { $0.ballparkId == "rogers-centre" }
+            return games.filter { $0.ballpark.isInternational }
         case "dome_dweller":
             return uniqueParkGames(games.filter { $0.ballpark.roof != .open })
         default:
@@ -1518,7 +1520,7 @@ private struct AchievementDetailSheet: View {
         guard sorted.count >= 2 else { return [] }
         var result: [AttendedGame] = []
         for i in 1..<sorted.count {
-            let diff = Calendar.current.dateComponents([.day], from: sorted[i - 1].date, to: sorted[i].date).day ?? 99
+            let diff = Self.localDayGap(sorted[i - 1], sorted[i])
             if diff == 1 {
                 if result.last?.id != sorted[i - 1].id { result.append(sorted[i - 1]) }
                 result.append(sorted[i])
@@ -1527,20 +1529,33 @@ private struct AchievementDetailSheet: View {
         return result
     }
 
+    /// Calendar days between two games, each read in its own ballpark's time
+    /// zone (a 7pm game then a 1pm game the next day is a gap of 1).
+    private static func localDayGap(_ a: AttendedGame, _ b: AttendedGame) -> Int {
+        func dayStamp(_ g: AttendedGame) -> Date? {
+            let c = g.ballpark.localCalendar.dateComponents([.year, .month, .day], from: g.date)
+            var utc = Calendar(identifier: .gregorian)
+            utc.timeZone = TimeZone(identifier: "UTC") ?? .current
+            return utc.date(from: c)
+        }
+        guard let da = dayStamp(a), let db = dayStamp(b) else { return 99 }
+        return Int((db.timeIntervalSince(da) / 86_400).rounded())
+    }
+
     /// Whether a specific game satisfies an event-based badge requirement.
     private func qualifies(game g: AttendedGame) -> Bool {
         switch achievement.id {
         // ── Game experience ──
-        case "extras":        return g.highlights.contains { Int($0.inning.dropFirst()) ?? 0 >= 10 }
+        case "extras":        return store.inningsPlayed(g) >= 10
         case "walkoff":       return g.highlights.contains { $0.kind == .walkoff }
-        case "blowout":       return abs(g.homeScore - g.awayScore) >= 10
-        case "duel":          return g.totalRuns <= 2
-        case "shutout":       return g.homeScore == 0 || g.awayScore == 0
+        case "blowout":       return g.hasTrustedScore && abs(g.homeScore - g.awayScore) >= 10
+        case "duel":          return g.hasTrustedScore && g.totalRuns <= 2
+        case "shutout":       return g.hasTrustedScore && (g.homeScore == 0 || g.awayScore == 0)
         case "slugfest":      return g.highlights.filter { $0.kind == .homeRun }.count >= 5
-        case "sunday":        return Calendar.current.component(.weekday, from: g.date) == 1 && (g.weather == .clear || g.weather == .partlyCloudy || g.weather == .cloudy)
+        case "sunday":        return g.ballpark.localCalendar.component(.weekday, from: g.date) == 1 && g.isNightGame == false
         case "rain":          return g.weather == .rain
         // ── Win streaks ──
-        case "streak", "streak5": return g.userWon
+        case "streak", "streak5": return g.hasTrustedScore && g.userWon
         // ── Rivalries ──
         case "rivalry_subway":   return ["nyy", "nym"].contains(g.homeTeamId) && ["nyy", "nym"].contains(g.awayTeamId)
         case "rivalry_freeway":  return ["lad", "laa"].contains(g.homeTeamId) && ["lad", "laa"].contains(g.awayTeamId)
@@ -1554,9 +1569,14 @@ private struct AchievementDetailSheet: View {
                 if achievement.id == "hid_classic_trio" {
                     return ["fenway-park", "wrigley-field", "dodger-stadium"].contains(g.ballparkId)
                 }
-                if achievement.id == "hid_one_run"   { return abs(g.homeScore - g.awayScore) == 1 }
-                if achievement.id == "hid_blowout15" { return abs(g.homeScore - g.awayScore) >= 15 }
-                if achievement.id == "hid_marathon"  { return g.highlights.contains { Int($0.inning.dropFirst()) ?? 0 >= 15 } }
+                if achievement.id == "hid_one_run"   { return g.hasTrustedScore && abs(g.homeScore - g.awayScore) == 1 }
+                if achievement.id == "hid_blowout15" { return g.hasTrustedScore && abs(g.homeScore - g.awayScore) >= 15 }
+                if achievement.id == "hid_marathon"  { return store.inningsPlayed(g) >= 15 }
+                if achievement.id == "hid_300k"      { return g.pitching.contains { $0.strikeOuts >= 15 } }
+                if achievement.id == "hid_cycle"     { return g.milestones.contains { $0.category == .cycle } }
+                if achievement.id == "hid_3000hit"   { return g.milestones.contains { $0.category == .hits && $0.stat == "Hit #3000" } }
+                if achievement.id == "hid_perfect"   { return g.milestones.contains { $0.category == .noHitter && $0.title.contains("Perfect Game") } }
+                if achievement.id == "hid_no_hitter" { return g.milestones.contains { $0.category == .noHitter } }
                 if achievement.id == "hid_grand_slam" { return g.highlights.contains { $0.description.lowercased().contains("grand slam") } }
                 return !g.milestones.isEmpty
             }

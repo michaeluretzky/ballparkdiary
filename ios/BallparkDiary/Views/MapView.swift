@@ -34,7 +34,9 @@ struct MapView: View {
                 }
             })) {
                 // ── Pin annotations ──
-                ForEach(Ballpark.all) { park in
+                // MLB's 30 parks, plus any special or international venue the
+                // user has actually been to (they don't count toward the quest).
+                ForEach(Ballpark.all + Ballpark.specialVenues.filter { store.visitedBallparkIds.contains($0.id) }) { park in
                     Annotation(park.name, coordinate: park.coordinate, anchor: .center) {
                         BallparkPin(
                             park: park,
@@ -118,8 +120,13 @@ struct MapView: View {
                     NextParkBanner(
                         parks: store.nearestUnvisitedParks(limit: 1, from: location.lastLocation),
                         origin: location.lastLocation ?? store.questAnchorLocation,
-                        anchoredToUser: location.hasUserLocation
+                        anchoredToUser: location.hasUserLocation,
+                        isPremium: storeKit.isPremium
                     ) { park in
+                        guard storeKit.isPremium else {
+                            showPaywall = true
+                            return
+                        }
                         withAnimation(Theme.Motion.gentle) {
                             selected = park
                             discoveryFact = store.discoveryFor(park)
@@ -315,6 +322,7 @@ private struct NextParkBanner: View {
     let parks: [Ballpark]
     let origin: CLLocation
     let anchoredToUser: Bool
+    let isPremium: Bool
     let onTap: (Ballpark) -> Void
     @State private var slideIn: Bool = false
 
@@ -346,7 +354,9 @@ private struct NextParkBanner: View {
                             .font(.system(size: 14, weight: .bold))
                             .foregroundStyle(Theme.textPrimary)
                             .lineLimit(1)
-                        Text(anchoredToUser
+                        Text(!isPremium
+                             ? "Pro plans your next park, nearest first"
+                             : anchoredToUser
                              ? "\(milesAway(park)) mi from you"
                              : "\(milesAway(park)) mi from your home park")
                             .font(.system(size: 11, weight: .medium))
@@ -356,7 +366,7 @@ private struct NextParkBanner: View {
 
                     Spacer()
 
-                    Image(systemName: "arrow.turn.down.right")
+                    Image(systemName: isPremium ? "arrow.turn.down.right" : "lock.fill")
                         .font(.system(size: 14, weight: .bold))
                         .foregroundStyle(Theme.lights)
                 }
@@ -372,6 +382,7 @@ private struct NextParkBanner: View {
                 )
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(isPremium ? "Next ballpark quest: \(park.name)" : "Next ballpark quest, Pro feature")
             .offset(y: slideIn ? 0 : 60)
             .opacity(slideIn ? 1 : 0)
             .onAppear {
@@ -423,6 +434,7 @@ private struct BallparkSnapshotCard: View {
                         .background(Circle().fill(Color.white.opacity(0.06)))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Close")
             }
             .padding(.horizontal, 16)
             .padding(.top, 14)
@@ -430,7 +442,9 @@ private struct BallparkSnapshotCard: View {
             // Facts row
             HStack(spacing: 18) {
                 MapFact(label: "Opened", value: "\(park.opened)")
-                MapFact(label: "Capacity", value: park.capacity.formatted(.number))
+                if park.capacity > 0 {
+                    MapFact(label: "Capacity", value: park.capacity.formatted(.number))
+                }
                 MapFact(label: "Roof", value: park.roof.rawValue)
             }
             .padding(.horizontal, 16)
